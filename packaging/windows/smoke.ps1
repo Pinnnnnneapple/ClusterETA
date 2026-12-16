@@ -25,6 +25,18 @@ function Invoke-CheckedProcess {
     }
 }
 
+function Get-Uninstaller {
+    param([string]$Directory)
+    $matches = @(Get-ChildItem -LiteralPath $Directory -File -ErrorAction SilentlyContinue |
+        Where-Object { $_.Name -match '^unins[0-9]{3}\.exe$' })
+    if ($matches.Count -ne 1) {
+        Write-Output "Install directory entries:"
+        Get-ChildItem -LiteralPath $Directory -Force -ErrorAction SilentlyContinue | ForEach-Object { Write-Output $_.Name }
+        throw "Expected one Inno uninstaller in $Directory; found $($matches.Count)."
+    }
+    return $matches[0].FullName
+}
+
 function Test-Bundle {
     param([string]$Directory)
 
@@ -45,6 +57,7 @@ $artifacts = Join-Path $repo '.build/windows/artifacts'
 $root = Join-Path $env:TEMP "ClusterETA 测试 $([guid]::NewGuid().ToString('N'))"
 $extracted = Join-Path $root 'Portable 应用'
 $installed = Join-Path $root 'Installed 应用'
+$installedSecond = Join-Path $root 'Installed second 应用'
 $data = Join-Path $root 'User 数据'
 $sentinel = Join-Path $data 'keep.txt'
 $runKey = 'HKCU:\Software\Microsoft\Windows\CurrentVersion\Run'
@@ -70,9 +83,11 @@ try {
     Test-Bundle -Directory (Join-Path $extracted 'ClusterETA')
 
     $silent = @('/VERYSILENT', '/SUPPRESSMSGBOXES', '/NORESTART')
+    Write-Output 'Stage: first installation'
     Invoke-CheckedProcess -Executable (Join-Path $artifacts 'ClusterETA-windows-x64-setup.exe') `
         -Arguments ($silent + '/SP-' + "/DIR=`"$installed`"") -TimeoutSeconds 120
     Test-Bundle -Directory $installed
+    $uninstaller = Get-Uninstaller $installed
 
     if (-not (Test-Path -LiteralPath $runKey)) {
         New-Item -Path $runKey -Force | Out-Null
@@ -80,7 +95,8 @@ try {
     New-ItemProperty -LiteralPath $runKey -Name $value -PropertyType String `
         -Value ('"{0}" --background' -f (Join-Path $installed 'ClusterETA.exe')) | Out-Null
     $seeded = $true
-    Invoke-CheckedProcess -Executable (Join-Path $installed 'unins000.exe') -Arguments $silent -TimeoutSeconds 120
+    Write-Output 'Stage: first uninstall'
+    Invoke-CheckedProcess -Executable $uninstaller -Arguments $silent -TimeoutSeconds 120
 
     if (Test-Path -LiteralPath (Join-Path $installed 'ClusterETA.exe')) {
         throw 'Uninstall did not remove ClusterETA.exe.'
@@ -91,11 +107,21 @@ try {
     if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'preserve user data') {
         throw 'Uninstall did not preserve the user data sentinel.'
     }
+    Write-Output 'Stage: second installation'
     Invoke-CheckedProcess -Executable (Join-Path $artifacts 'ClusterETA-windows-x64-setup.exe') `
-        -Arguments ($silent + '/SP-' + "/DIR=`"$installed`"") -TimeoutSeconds 120
+        -Arguments ($silent + '/SP-' + "/DIR=`"$installedSecond`"") -TimeoutSeconds 120
+    Test-Bundle -Directory $installedSecond
+    $uninstaller = Get-Uninstaller $installedSecond
     $portableCommand = '"{0}" --background' -f (Join-Path $extracted 'ClusterETA/ClusterETA.exe')
     New-ItemProperty -LiteralPath $runKey -Name $value -PropertyType String -Value $portableCommand | Out-Null
-    Invoke-CheckedProcess -Executable (Join-Path $installed 'unins000.exe') -Arguments $silent -TimeoutSeconds 120
+    Write-Output 'Stage: second uninstall'
+    Invoke-CheckedProcess -Executable $uninstaller -Arguments $silent -TimeoutSeconds 120
+    if (Test-Path -LiteralPath (Join-Path $installedSecond 'ClusterETA.exe')) {
+        throw 'Second uninstall did not remove ClusterETA.exe.'
+    }
+    if ((Get-Content -LiteralPath $sentinel -Raw).Trim() -ne 'preserve user data') {
+        throw 'Second uninstall did not preserve the user data sentinel.'
+    }
     if ((Get-ItemProperty -LiteralPath $runKey -Name $value -ErrorAction SilentlyContinue).$value -cne $portableCommand) {
         throw 'Uninstall did not preserve the portable autorun entry.'
     }

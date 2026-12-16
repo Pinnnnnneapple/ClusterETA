@@ -522,14 +522,19 @@ def smoke_test(app, directory):
             details.table.selectRow(0)
             if "1040" not in details.identity.text() or "1039" not in details.job_notes.text():
                 return
-            monitor.toggle_float()
+            floating.close_button.click()
             if floating.isVisible():
                 return
-            monitor.toggle_float()
+            details.float_button.click()
             if not floating.isVisible() or not floating.windowFlags() & Qt.WindowType.WindowStaysOnTopHint:
                 return
-            monitor.refresh()
-            if (not monitor.snapshot.get("demo") or monitor.worker is not None or
+            details.hide()
+            floating.open_button.click()
+            if not details.isVisible():
+                return
+            previous = monitor.snapshot
+            details.refresh_button.click()
+            if (previous is monitor.snapshot or not monitor.snapshot.get("demo") or monitor.worker is not None or
                     (directory.exists() and any(directory.iterdir()))):
                 return
             result = 0
@@ -537,6 +542,12 @@ def smoke_test(app, directory):
             if sys.stderr is not None:
                 print(f"Smoke test failed: {exc}", file=sys.stderr)
         finally:
+            monitor.clock.stop()
+            monitor.details.hide()
+            monitor.floating.hide()
+            monitor.details.deleteLater()
+            monitor.floating.deleteLater()
+            monitor.deleteLater()
             app.quit()
 
     QTimer.singleShot(0, check)
