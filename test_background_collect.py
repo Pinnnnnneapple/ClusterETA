@@ -1,0 +1,182 @@
+import contextlib
+import io
+import json
+import subprocess
+import tempfile
+import unittest
+from pathlib import Path
+from unittest.mock import Mock, patch
+
+import collect
+from settings import ConfigError, load_config
+
+
+def task(identifier="oct", **changes):
+    spec = dict(id=identifier, name="sample-download", file="~/status.json",
+                expected=dict(started_utc="2030-10-01T00:00:00Z", pid=321, host="sample-node",
+                              month="203010", release_sha256="a" * 64),
+                args=["--month", "203010"], script="sample_stage.py", total=936, unit="小时")
+    spec.update(changes)
+    return spec
+
+
+def host(**changes):
+    spec = dict(name="集群", target="offline-login", scheduler="slurm", backgroundTasks=[task()],
+                projects=[dict(prefix="sample", project="Sample", purposes={
+                    "sample-download": "示例数据采集"})])
+    spec.update(changes)
+    return spec
+
+
+def reading(done, stamp, *, state="running", attempt="attempt-1", identifier="oct"):
+    return dict(id="bg-" + identifier, name="source name", state=state, stamp=stamp, done=done,
+                total=936, attempt=attempt, note="采集证据")
+
+
+class BackgroundConfigTests(unittest.TestCase):
+    def load(self, value):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "config.json"
+            path.write_text(json.dumps(value, ensure_ascii=False), encoding="utf-8")
+            return load_config(path), path.parent
+
+    def test_local_and_remote_paths(self):
+        config, directory = self.load(dict(hosts=[host()], backgroundTasks=[
+            task("local", file="state/run.json", manifest="state/manifest.json",
+                 exitFile="state/exit", project="项目", purpose="数据采集")]))
+        remote, = config["hosts"][0]["backgroundTasks"]
+        local, = config["backgroundTasks"]
+        self.assertEqual(remote["file"], "~/status.json")
+        self.assertEqual(remote["expected"]["pid"], 321)
+        for key, name in (("file", "run.json"), ("manifest", "manifest.json"), ("exitFile", "exit")):
+            self.assertEqual(local[key], str(directory / "state" / name))
+        self.assertEqual(self.load(dict(hosts=[], backgroundTasks=[task()]))[0]["hosts"], [])
+        with self.assertRaisesRegex(ConfigError, "hosts"):
+            self.load(dict(backgroundTasks=[task()]))
+
+    def test_invalid_background_fields_and_duplicate_ids(self):
+        for field, value in (("file", "private/relative"), ("expected", dict(started_utc="private")),
+                             ("args", [1]), ("total", False), ("stallSeconds", 0), ("unit", "")):
+            with self.subTest(field=field), self.assertRaisesRegex(ConfigError, field) as raised:
+                self.load(dict(hosts=[host(backgroundTasks=[task(**{field: value})])]))
+            self.assertNotIn("private", str(raised.exception))
+        with self.assertRaisesRegex(ConfigError, "id must be unique"):
+            self.load(dict(hosts=[host()], backgroundTasks=[task()]))
+
+
+class BackgroundSnapshotTests(unittest.TestCase):
+    def setUp(self):
+        self.host = host()
+        self.db = {}
+
+    def snapshot(self, observation, now, scheduler=()):
+        with patch.object(collect.time, "time", return_value=now):
+            return collect.snapshot(dict(hosts=[self.host]), self.db, lambda _: dict(
+                scheduler=None if scheduler is None else list(scheduler), background=observation))
+
+    def test_eta_state_and_retry_use_current_attempt(self):
+        batch = dict(id="17", name="sample-download", state="queued")
+        for done, stamp in ((450, 1000), (451, 1060), (452, 1120)):
+            result = self.snapshot([reading(done, stamp)], stamp + 1, [batch.copy()])
+        scheduler, row = result["jobs"]
+        self.assertEqual(result["errors"], [])
+        self.assertEqual(scheduler["id"], "17")
+        self.assertNotIn("eta", scheduler)
+        self.assertEqual((row["id"], row["host"], row["name"], row["state"]),
+                         ("bg-oct", "集群", "sample-download", "running"))
+        self.assertEqual((row["project"], row["purpose"]), ("Sample", "示例数据采集"))
+        self.assertEqual(row["eta"], (936 - 452) * 60 - 1)
+        self.assertEqual(row["progress"], 452 / 936)
+        self.assertIn("452/936小时", row["note"])
+
+        stalled, = self.snapshot([reading(452, 1120, state="stalled")], 2120)["jobs"]
+        self.assertEqual(stalled["state"], "stalled")
+        self.assertNotIn("eta", stalled)
+        failed, = self.snapshot([reading(936, 2150, state="failed")], 2151)["jobs"]
+        self.assertEqual((failed["state"], failed["progress"]), ("failed", 1))
+        self.assertNotIn("eta", failed)
+        for done, stamp in ((452, 2210), (453, 2270), (454, 2330)):
+            retry, = self.snapshot([reading(done, stamp, attempt="attempt-2")], stamp + 1)["jobs"]
+            if done < 454:
+                self.assertNotIn("eta", retry)
+        self.assertEqual(retry["eta"], (936 - 454) * 60 - 1)
+        self.assertEqual(retry["attempt"], "attempt-2")
+
+    def test_counter_rollback_requires_new_progress_above_previous_peak(self):
+        for done, stamp in ((450, 1000), (451, 1060), (452, 1120)):
+            self.snapshot([reading(done, stamp)], stamp + 1)
+        for done, stamp in ((451, 1060), (445, 1180), (446, 1240), (452, 1300), (453, 1360)):
+            row, = self.snapshot([reading(done, stamp)], 1361)["jobs"]
+            self.assertNotIn("eta", row)
+        row, = self.snapshot([reading(454, 1420)], 1421)["jobs"]
+        self.assertEqual(row["eta"], (936 - 454) * 60 - 1)
+
+    def test_stagnation_needs_fresh_unchanged_counters_and_incomplete_work(self):
+        row, = self.snapshot([reading(452, 1000)], 1001)["jobs"]
+        for now in (1401, 1901, 2001):
+            row, = self.snapshot([reading(452, 1000)], now)["jobs"]
+            self.assertEqual(row["state"], "running")
+        self.snapshot([reading(452, 1500)], 1501)
+        row, = self.snapshot([reading(452, 2000)], 2001)["jobs"]
+        self.assertEqual(row["state"], "stalled")
+        self.assertNotIn("eta", row)
+        self.assertIn("进度未变", row["note"])
+        resumed, = self.snapshot([reading(453, 2500)], 2501)["jobs"]
+        self.assertEqual(resumed["state"], "running")
+        for stamp in (2600, 3100, 3600):
+            full, = self.snapshot([reading(936, stamp)], stamp + 1)["jobs"]
+            self.assertEqual(full["state"], "running")
+            self.assertNotIn("eta", full)
+
+    def test_reader_errors_are_isolated_and_malformed_row_does_not_hide_other_tasks(self):
+        self.host["backgroundTasks"].append(task("nov"))
+        batch = dict(id="17", name="sample-download", state="queued")
+        observations = [reading(452, 1000), dict(id="bg-nov", state=[]), reading(452, 1000)]
+        result = self.snapshot(observations, 1001, [batch.copy()])
+        self.assertEqual([row["state"] for row in result["jobs"]], ["queued", "unknown", "unknown"])
+        result = self.snapshot(None, 1002, [batch.copy()])
+        self.assertEqual([row["state"] for row in result["jobs"]], ["queued", "stale", "stale"])
+        self.assertEqual(result["errors"], ["集群 · 后台任务读取失败"])
+        result = self.snapshot([reading(452, 1002)], 1003, None)
+        self.assertEqual([row["state"] for row in result["jobs"]], ["stale", "running", "unknown"])
+        self.assertEqual(result["errors"], ["集群 · 采集失败"])
+
+    def test_local_only_snapshot_can_be_saved(self):
+        cfg = dict(hosts=[], backgroundTasks=[task(project="Sample", purpose="数据采集")])
+        with tempfile.TemporaryDirectory() as tmp, patch.object(collect, "data_dir", return_value=Path(tmp)), \
+                patch.object(collect, "background_rows", return_value=[reading(452, 1001)]) as local:
+            path = Path(tmp)
+            (path / "config.json").write_text(json.dumps(cfg), encoding="utf-8")
+            snapshot = collect.main()
+            self.assertEqual(json.loads((path / "snapshot.json").read_text()), snapshot)
+            local.assert_called_once()
+        job, = snapshot["jobs"]
+        self.assertEqual((job["host"], job["project"], job["purpose"]), ("本机", "Sample", "数据采集"))
+
+
+class BackgroundRemoteTests(unittest.TestCase):
+    def test_ssh_runs_both_readers_once_and_isolates_failure(self):
+        probe = Mock(return_value=[])
+        background = Mock(return_value=[reading(452, 1000)])
+
+        def command(argv, *, input, **kwargs):
+            definitions, marker, body = input.decode("utf-8").partition("\ncfg=")
+            namespace = {}
+            exec(definitions, namespace)
+            namespace.update(probe=probe, background_rows=background)
+            with contextlib.redirect_stdout(io.StringIO()) as output:
+                exec(marker + body, namespace)
+            return subprocess.CompletedProcess(argv, 0, stdout=output.getvalue().encode("utf-8"))
+
+        for reader in (probe, background):
+            with self.subTest(reader=reader):
+                reader.side_effect = OSError
+                with patch.object(collect, "ssh_executable", return_value="offline-ssh"), \
+                        patch.object(collect.subprocess, "run", side_effect=command) as run:
+                    result = collect.remote(host(plugins=[]))
+                    run.assert_called_once()
+                    self.assertEqual(run.call_args.args[0][-2:], ["offline-login", "python3 -B -"])
+                self.assertEqual(result, dict(scheduler=None if reader is probe else [],
+                                              background=None if reader is background else [reading(452, 1000)]))
+                reader.side_effect = None
+        self.assertEqual((probe.call_count, background.call_count), (2, 2))

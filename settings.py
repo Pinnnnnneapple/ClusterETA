@@ -1,15 +1,18 @@
 """Private local configuration shared by the collector and desktop clients."""
 
 import json
+import math
 import os
 import re
 from pathlib import Path
 
 from probe import log_rule_error
+from sources import _utc_seconds
 
 
 SCHEDULERS = frozenset({"lsf", "pbs", "slurm"})
 PLUGINS = frozenset({"wrf", "progress", "campaigns", "cycles"})
+LOCAL_BACKGROUND_HOST = "本机"
 
 
 class ConfigError(ValueError):
@@ -107,6 +110,50 @@ def _validate_remote_sources(host, where):
             raise ConfigError(f"{field}.stamps must contain 1–500 unique directory names")
 
 
+def _validate_background(value, field, ids, directory=None):
+    for task, where in _records(value, field):
+        identifier = _text(task, "id", where)
+        if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", identifier):
+            raise ConfigError(f"{where}.id must be 1–64 letters, digits, dots, underscores, or hyphens")
+        if identifier in ids:
+            raise ConfigError(f"{where}.id must be unique across backgroundTasks")
+        ids.add(identifier)
+        for key in ("name", "script"):
+            _text(task, key, where)
+        for key in ("project", "purpose", "unit"):
+            if key in task:
+                _text(task, key, where)
+        for key in ("file", "manifest", "exitFile"):
+            if key == "file" or key in task:
+                path = _text(task, key, where)
+                if directory is not None:
+                    task[key] = _local_path(path, directory, f"{where}.{key}")
+                elif not path.startswith(("/", "~/")):
+                    raise ConfigError(f"{where}.{key} must be absolute or start with ~/ on the remote host")
+        for key in ("total", "stallSeconds"):
+            if key in task and (type(task[key]) is not int or task[key] < 1):
+                raise ConfigError(f"{where}.{key} must be a positive integer")
+        if task.get("total", 0) > 1 << 53:
+            raise ConfigError(f"{where}.total exceeds the supported progress range")
+        args = task.get("args")
+        if not isinstance(args, list) or any(not isinstance(arg, str) or "\0" in arg for arg in args):
+            raise ConfigError(f"{where}.args must be a list of arguments")
+        expected = task.get("expected")
+        if (not isinstance(expected, dict) or any(
+                not key.strip() or "\0" in key
+                or type(val) not in (str, int, float, bool, type(None))
+                or (isinstance(val, float) and not math.isfinite(val))
+                or (isinstance(val, str) and "\0" in val)
+                for key, val in expected.items())):
+            raise ConfigError(f"{where}.expected must map field names to scalar values")
+        started = _text(expected, "started_utc", f"{where}.expected")
+        try:
+            if _utc_seconds(started) <= 0:
+                raise ValueError
+        except (ValueError, OverflowError, OSError):
+            raise ConfigError(f"{where}.expected.started_utc must be an ISO timestamp in UTC") from None
+
+
 def load_config(path: Path) -> dict:
     """Validate config.json and resolve only paths consumed on this computer."""
     try:
@@ -119,13 +166,16 @@ def load_config(path: Path) -> dict:
         raise ConfigError("config.json must contain an object")
 
     directory = path.absolute().parent
+    local_tasks = config.get("backgroundTasks", [])
+    background_ids = set()
+    _validate_background(local_tasks, "backgroundTasks", background_ids, directory)
     hosts = config.get("hosts")
-    if not isinstance(hosts, list) or not hosts:
-        raise ConfigError("hosts must be a nonempty list")
+    if not isinstance(hosts, list) or (not hosts and not local_tasks):
+        raise ConfigError("hosts must be a list and may be empty only with local backgroundTasks")
     names = set()
     for host, where in _records(hosts, "hosts"):
         name = _text(host, "name", where)
-        if name in names:
+        if name in names or (local_tasks and name == LOCAL_BACKGROUND_HOST):
             raise ConfigError(f"{where}.name must be unique")
         names.add(name)
         if not valid_target(host.get("target")):
@@ -149,6 +199,7 @@ def load_config(path: Path) -> dict:
             _text(rule, "project", field)
             _string_map(rule.get("purposes", {}), f"{field}.purposes")
         _validate_remote_sources(host, where)
+        _validate_background(host.get("backgroundTasks", []), f"{where}.backgroundTasks", background_ids)
     for summary, where in _records(config.get("summaries", []), "summaries"):
         _text(summary, "name", where)
         summary["file"] = _local_path(_text(summary, "file", where), directory, f"{where}.file")

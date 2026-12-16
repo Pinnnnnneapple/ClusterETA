@@ -78,6 +78,40 @@ open '.build/ClusterETA.app'
 
 可在每台主机中用 `plugins` 选择进度来源。省略时保持旧行为，空列表只读调度器。参阅[适配器说明](docs/ADAPTERS.md)和[可选 AI 接入](docs/AI.md)。退出应用后可移除编译出的应用包，配置和历史记录独立保留。
 
+## 后台任务
+
+本机进程使用顶层 `backgroundTasks` 列表，远程进程使用对应主机的 `hosts[].backgroundTasks`。任务状态 JSON 包含 `host`、`pid`、`started_utc`、`updated_utc`、`status`、`done`、`total` 和 `phase`；例如 `done: 25`、`total: 100` 表示 100 个单位中完成 25 个。通过 `expected` 绑定本次运行，通过 `script` 和 `args` 核对进程身份；`exitFile` 使用独立路径记录退出状态。配置 `manifest` 时，清单文件的 SHA-256 必须与状态 JSON 中的 `manifest_sha256` 一致，且状态的 `phase` 必须为 `ready`。每次重试都要重新绑定身份和路径。
+
+```json
+{
+  "hosts": [],
+  "backgroundTasks": [
+    {
+      "id": "example-01",
+      "name": "example task",
+      "file": "/example/status.json",
+      "expected": {
+        "host": "example-host",
+        "pid": 12345,
+        "started_utc": "2026-01-01T00:00:00Z"
+      },
+      "script": "/example/task.py",
+      "args": [
+        "--batch",
+        "one"
+      ],
+      "exitFile": "/example/exit.txt",
+      "manifest": "/example/inputs.json",
+      "total": 100,
+      "unit": "items",
+      "stallSeconds": 900
+    }
+  ]
+}
+```
+
+没有可靠总量时，只有状态明确报告成功，且本次退出码为 0 或清单校验通过，才能标记完成。预计时间使用同一次运行的增量进度。采集器只读取指定证据并检查对应进程，不扫描其他进程，也不需要调度器作业号。任务完成状态或预计时间不代表科研结果已经验收。
+
 ## 自定义日志进度
 
 每次运行请新建日志，最后一行以整数计数和换行符结尾，数字不加千位分隔符。已有集群可离线修改进度规则。例如训练作业名为 `train_01`，工作目录中的 `run.log` 持续写入 `Step 23 / 100`，在高级设置填入作业名模式 `train*`、文件名 `run.log` 和标记 `Step`。组件会显示 23% 的进度。需要多个时间点才能预测剩余时间。多个作业共用工作目录时不会猜测日志归属。

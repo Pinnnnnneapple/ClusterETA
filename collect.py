@@ -4,6 +4,7 @@ import copy
 import datetime
 import errno
 import json
+import math
 import os
 import shutil
 import statistics
@@ -14,8 +15,9 @@ from contextlib import contextmanager
 from pathlib import Path
 
 from identity import identify, label as label_job
-from predict import enrich
-from settings import ConfigError, data_dir, load_config, valid_target
+from predict import MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, enrich
+from settings import ConfigError, LOCAL_BACKGROUND_HOST, data_dir, load_config, valid_target
+from sources import background_rows
 
 ROOT = Path(__file__).resolve().parent
 
@@ -67,11 +69,24 @@ def ssh_background_options():
 
 def remote(host):
     cmd = ssh_command(host.get("target"), host.get("identity"))
-    remote_keys = ("scheduler", "wrf", "campaigns", "cycles", "plugins", "logRule")
+    remote_keys = ("scheduler", "wrf", "campaigns", "cycles", "plugins", "logRule", "backgroundTasks")
     cfg = {key: host[key] for key in remote_keys if key in host}
     script = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in ("probe.py", "sources.py"))
     script += "\ncfg=json.loads(%r)\n" % json.dumps(cfg, allow_nan=False)
-    script += "print('HPC_RESULT='+json.dumps(apply_plugins(probe(cfg), cfg), allow_nan=False))\n"
+    if cfg.get("backgroundTasks"):
+        script += """
+def _collection_json(reader):
+    try:
+        return json.dumps(reader(), allow_nan=False)
+    except Exception:
+        return 'null'
+
+scheduler = _collection_json(lambda: apply_plugins(probe(cfg), cfg))
+background = _collection_json(lambda: background_rows(cfg))
+print('HPC_RESULT={"scheduler":' + scheduler + ',"background":' + background + '}')
+"""
+    else:
+        script += "print('HPC_RESULT='+json.dumps(apply_plugins(probe(cfg), cfg), allow_nan=False))\n"
     proc = subprocess.run(cmd + ["python3 -B -"], input=script.encode("utf-8"),
                           capture_output=True, timeout=55, **ssh_background_options())
     if proc.returncode:
@@ -161,9 +176,104 @@ def receipt_forecast(r, now):
         r["note"] = "本轮耗时超过近期中位数，等待新记录"
 
 
+def background_forecast(row, run, now, stall_seconds):
+    attempt, stamp, done, total = (row.get(key) for key in ("attempt", "stamp", "done", "total"))
+    if attempt and (attempt != run.get("attempt") or (total is not None and total != run.get("total"))):
+        run.clear()
+        run.update(attempt=attempt, total=total)
+    if (row["state"] != "running" or not attempt or done is None
+            or not (type(stamp) in (int, float) and 0 < stamp <= now)):
+        run.pop("samples", None)
+        run.pop("flat", None)
+        return
+
+    last_stamp = run.get("stamp", 0)
+    last_done = run.get("done")
+    if stamp < last_stamp or (stamp == last_stamp and done != last_done):
+        run.pop("samples", None)
+        run.pop("flat", None)
+        return
+    peak = run.get("peak", -1)
+    if stamp > last_stamp:
+        run.update(stamp=stamp, done=done, peak=max(peak, done))
+        flat_start, flat_count = run.get("flat", (stamp, 0)) if done == last_done else (stamp, 0)
+        run["flat"] = [flat_start, flat_count + 1]
+        if done < peak:
+            run.pop("samples", None)
+        else:
+            samples = run.setdefault("samples", [])
+            if done > peak or not samples:
+                samples.append([stamp, done])
+    flat_start, flat_count = run.get("flat", (stamp, 0))
+    if done < total and flat_count >= 3 and stamp - flat_start >= stall_seconds:
+        run.pop("samples", None)
+        row["state"] = "stalled"
+        row["note"] += f" · 连续 {(stamp - flat_start) // 60:.0f} 分钟进度未变"
+        return
+    samples = [sample for sample in run.get("samples", [])[-MAX_RATE_SAMPLES:]
+               if now - sample[0] <= RATE_WINDOW_SECONDS]
+    run["samples"] = samples
+    if len(samples) < 3 or now - samples[-1][0] >= stall_seconds or done >= total:
+        return
+    seconds_per_unit = [(b[0] - a[0]) / (b[1] - a[1]) for a, b in zip(samples, samples[1:])]
+    remaining = (total - done) * statistics.median(seconds_per_unit) - (now - samples[-1][0])
+    if math.isfinite(remaining) and remaining > 0:
+        row["eta"] = max(1, round(remaining))
+        row["eta_samples"] = len(seconds_per_unit)
+
+
+def background_snapshot(rows, host, cache, now):
+    tasks = host.get("backgroundTasks", [])
+    known = {"bg-" + task["id"] for task in tasks}
+    history = cache.get("backgroundHistory", {})
+    if not known:
+        cache.pop("backgroundHistory", None)
+        return []
+    observations = {}
+    if isinstance(rows, list):
+        for observation in rows:
+            identifier = observation.get("id") if isinstance(observation, dict) else None
+            if isinstance(identifier, str) and identifier in known:
+                observations[identifier] = None if identifier in observations else observation
+    history = {identifier: run for identifier, run in history.items() if identifier in known}
+    cache["backgroundHistory"] = history
+    jobs = []
+    for task in tasks:
+        identifier = "bg-" + task["id"]
+        evidence = observations.get(identifier) or {}
+        state = evidence.get("state")
+        if state not in ("running", "stalled", "failed", "completed", "unknown"):
+            evidence = {}
+            state = "unknown" if isinstance(rows, list) else "stale"
+        row = dict(id=identifier, name=task["name"], host=host["name"], state=state)
+        note = evidence.get("note")
+        row["note"] = note if isinstance(note, str) and note else "后台任务状态待核实"
+        unit = task.get("unit") or evidence.get("unit")
+        if isinstance(unit, str) and unit:
+            row["unit"] = unit
+        attempt, stamp = evidence.get("attempt"), evidence.get("stamp")
+        if isinstance(attempt, str) and attempt:
+            row["attempt"] = attempt
+        if type(stamp) in (int, float) and 0 < stamp < float("inf"):
+            row["stamp"] = stamp
+        done, total = evidence.get("done"), evidence.get("total")
+        if (type(done) is int and type(total) is int and 0 <= done <= total <= 1 << 53 and total > 0
+                and ("total" not in task or total == task["total"])):
+            row.update(done=done, total=total, progress=done / total)
+            row["note"] = f"{done}/{total}{row.get('unit', '')} · {row['note']}"
+        label_job(row, host)
+        for field in ("project", "purpose"):
+            if field in task:
+                row[field] = task[field]
+        background_forecast(row, history.setdefault(identifier, {}), now, task.get("stallSeconds", 900))
+        jobs.append(row)
+    return jobs
+
+
 def snapshot(config, db, fetch=remote):
-    hosts = config["hosts"]
-    if not hosts or len({h["name"] for h in hosts}) != len(hosts):
+    local_tasks = config.get("backgroundTasks", [])
+    hosts = config.get("hosts", [])
+    if (not hosts and not local_tasks) or len({h["name"] for h in hosts}) != len(hosts):
         raise ValueError("host names")
     errors, jobs = [], []
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
@@ -172,8 +282,14 @@ def snapshot(config, db, fetch=remote):
             label = h["name"]
             key = json.dumps([label, h["target"], h["scheduler"]])
             cache = db.setdefault(key, {})
+            background = None
             try:
                 rows = future.result()
+                if isinstance(rows, dict):
+                    background = rows.get("background")
+                    rows = rows.get("scheduler")
+                if not isinstance(rows, list):
+                    raise ValueError("invalid scheduler result")
                 now = time.time()
                 for row in rows:
                     row["host"] = label
@@ -209,6 +325,19 @@ def snapshot(config, db, fetch=remote):
                 for row in cache.get("rows", []):
                     old = time.strftime("%m-%d %H:%M", time.localtime(cache["stamp"]))
                     jobs.append(dict(row, state="stale", eta=None, note="上次更新 " + old))
+            if h.get("backgroundTasks") and not isinstance(background, list):
+                errors.append(label + " · 后台任务读取失败")
+            jobs.extend(background_snapshot(background, h, cache, time.time()))
+    if local_tasks:
+        local = dict(name=LOCAL_BACKGROUND_HOST, backgroundTasks=local_tasks)
+        try:
+            rows = background_rows(local)
+            if not isinstance(rows, list):
+                raise ValueError("invalid background result")
+        except Exception:
+            rows = None
+            errors.append(LOCAL_BACKGROUND_HOST + " · 后台任务读取失败")
+        jobs.extend(background_snapshot(rows, local, db.setdefault("local:background", {}), time.time()))
     for source in config.get("summaries", []):
         try:
             rows = list(local_rows(source))

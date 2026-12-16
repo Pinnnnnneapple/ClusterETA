@@ -65,3 +65,37 @@ For ordinary progress reports the estimator needs three distinct timestamps. It 
 The collector has no submit or cancel actions. It sends a read-only Python probe via SSH. The optional job reporter writes a small progress file when explicitly called by your job. Keep snapshots, host details, project labels and SSH keys out of Git. See [Security](SECURITY.md) and [Contributing](CONTRIBUTING.md). Run offline tests with `python3 -B -m unittest` on macOS or Linux.
 
 [MIT license](LICENSE)
+
+## Background tasks
+
+Use the top-level `backgroundTasks` list for local processes and `hosts[].backgroundTasks` for remote processes. A task reports a JSON status file containing `host`, `pid`, `started_utc`, `updated_utc`, `status`, `done`, `total`, and `phase`; for example, `done: 25` and `total: 100` report 25 of 100 units. Configure `expected` to bind the status to the intended run, and `script` and `args` to verify its process identity. Use a separate `exitFile` path for the exit status. When `manifest` is configured, the file’s SHA-256 must match `manifest_sha256` in the status JSON and the status `phase` must be `ready`. Rebind the identity and paths for each retry.
+
+```json
+{
+  "hosts": [],
+  "backgroundTasks": [
+    {
+      "id": "example-01",
+      "name": "example task",
+      "file": "/example/status.json",
+      "expected": {
+        "host": "example-host",
+        "pid": 12345,
+        "started_utc": "2026-01-01T00:00:00Z"
+      },
+      "script": "/example/task.py",
+      "args": [
+        "--batch",
+        "one"
+      ],
+      "exitFile": "/example/exit.txt",
+      "manifest": "/example/inputs.json",
+      "total": 100,
+      "unit": "items",
+      "stallSeconds": 900
+    }
+  ]
+}
+```
+
+Without a reliable total, mark a run complete only when it explicitly reports success and either its exit code is 0 or its manifest passes validation. ETA uses incremental progress from the same run. The collector reads only the specified evidence and checks the identified process; it does not scan other processes or require a scheduler job ID. A completed status or an ETA is not scientific acceptance of the results.
