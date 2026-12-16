@@ -8,6 +8,7 @@ PrivilegesRequired=lowest
 ArchitecturesAllowed=x64compatible
 ArchitecturesInstallIn64BitMode=x64compatible
 UninstallDisplayIcon={app}\ClusterETA.exe
+SetupIconFile={#AppIcon}
 OutputDir={#ArtifactsDir}
 OutputBaseFilename=ClusterETA-windows-x64-setup
 WizardStyle=modern

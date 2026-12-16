@@ -1,9 +1,11 @@
 import contextlib
+import hashlib
 import io
 import json
 import subprocess
 import tempfile
 import unittest
+from datetime import datetime, timezone
 from pathlib import Path
 from unittest.mock import Mock, patch
 
@@ -152,6 +154,76 @@ class BackgroundSnapshotTests(unittest.TestCase):
             local.assert_called_once()
         job, = snapshot["jobs"]
         self.assertEqual((job["host"], job["project"], job["purpose"]), ("本机", "Sample", "数据采集"))
+
+    def test_recovery_replaces_eta_and_requires_current_evidence(self):
+        started = datetime(2030, 10, 1, tzinfo=timezone.utc).timestamp()
+        sample = self.host["backgroundTasks"][0]
+        sample.update(manifest="~/sample/manifest.json", exitFile="~/sample/exit")
+        verifier = task("verify", file="~/verifier/status.json", exitFile="~/verifier/exit",
+                        manifest="~/sample/manifest.json")
+        verifier["expected"].update(pid=322, started_utc="2030-10-01T00:10:00Z")
+        self.host["backgroundTasks"].append(verifier)
+        for done, offset in ((450, 120), (451, 180), (452, 240)):
+            stamp = started + offset
+            active, _ = self.snapshot([reading(done, stamp)], stamp + 1)["jobs"]
+        self.assertIn("eta", active)
+
+        def attempt(pid, launch):
+            identity = [sample["expected"]["host"], pid, launch]
+            return hashlib.sha256(json.dumps(identity).encode("ascii")).hexdigest()
+
+        proof = "b" * 64
+        replacement_launch = "2030-10-01T00:15:00Z"
+        verifier_attempt = attempt(verifier["expected"]["pid"], verifier["expected"]["started_utc"])
+        accepted_at = started + 1100
+        recovered = dict(reading(936, started + 1000, state="resolved", attempt=attempt(323, replacement_launch)),
+                         resolvedBy="bg-verify", note="已恢复并通过验收", exitFile="~/private/exit",
+                         recovery=dict(pid=323, started_utc=replacement_launch, failure=started + 300,
+                                       manifest=proof))
+        accepted = dict(reading(936, accepted_at, state="completed", identifier="verify",
+                                attempt=verifier_attempt), verified_recovery=proof, verified_exit=accepted_at + 1)
+        original, verifier_row = self.snapshot([recovered, accepted], accepted_at + 1)["jobs"]
+        self.assertEqual((original["state"], original["resolvedBy"], original["progress"]),
+                         ("resolved", "bg-verify", 1))
+        self.assertEqual((original["done"], original["total"]), (936, 936))
+        self.assertEqual(verifier_row["state"], "completed")
+        self.assertIn("已恢复并通过验收", original["note"])
+        self.assertNotIn("eta", original)
+        self.assertNotIn("~/private/exit", json.dumps(original))
+        self.assertNotIn(proof, json.dumps([original, verifier_row]))
+        self.assertNotIn("recovery", original)
+        self.assertNotIn("verified_recovery", verifier_row)
+        self.assertNotIn("verified_exit", verifier_row)
+
+        other_spelling = verifier["expected"]["started_utc"].replace("Z", "+00:00")
+        alias_pid = verifier["expected"]["pid"]
+        parent = "d" * 64
+        alias = dict(recovered, attempt=attempt(alias_pid, other_spelling),
+                     recovery=dict(recovered["recovery"], pid=alias_pid, started_utc=other_spelling, parent=parent))
+        missing_evidence = (
+            ("missing original", [accepted], "unknown"),
+            ("missing verifier", [recovered], "unknown"),
+            ("duplicate verifier", [recovered, accepted, accepted], "unknown"),
+            ("failed verifier", [recovered, dict(accepted, state="failed")], "unknown"),
+            ("incomplete verifier", [recovered, dict(accepted, done=935)], "unknown"),
+            ("early verifier", [recovered, dict(accepted, stamp=started + 999)], "unknown"),
+            ("early verifier exit", [recovered, dict(accepted, verified_exit=accepted_at - 1)], "unknown"),
+            ("late failure proof", [dict(recovered, recovery=dict(recovered["recovery"],
+                                                                  failure=started + 901)), accepted], "unknown"),
+            ("mismatched manifest", [recovered, dict(accepted, verified_recovery="c" * 64)], "unknown"),
+            ("wrong verifier link", [dict(recovered, resolvedBy="bg-other"), accepted], "unknown"),
+            ("wrong verifier attempt", [recovered, dict(accepted, attempt="c" * 64)], "unknown"),
+            ("aliased verifier launch", [alias, dict(accepted, verified_parent=parent)], "unknown"),
+            ("missing transport", None, "stale"),
+        )
+        for case, observation, state in missing_evidence:
+            with self.subTest(case=case):
+                self.snapshot([recovered, accepted], accepted_at + 1)
+                missing, _ = self.snapshot(observation, accepted_at + 2)["jobs"]
+                self.assertEqual(missing["state"], state)
+                self.assertNotIn("resolvedBy", missing)
+                self.assertNotIn("已恢复并通过验收", missing["note"])
+                self.assertNotIn("eta", missing)
 
 
 class BackgroundRemoteTests(unittest.TestCase):

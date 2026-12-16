@@ -30,7 +30,7 @@ private let diagnostics = [
     "检查点估算，未验收":"Checkpoint estimate, pending verification", "轮次记录待核实":"Cycle receipts unverified",
     "最近一轮耗时异常，待核实":"Last cycle unusually slow", "本轮耗时超过近期中位数，等待新记录":"Cycle taking longer than usual. Waiting for an update.",
     "可能超时":"May time out", "预计耗时超过申请时限":"Forecast exceeds the time limit",
-    "未检测到新进度":"No new progress"
+    "未检测到新进度":"No new progress", "已恢复并通过验收":"Recovered and verified"
 ]
 private let diagnosticFormats = [
     ("^上次更新 (.+)$","Last update $1"), ("^已发布 ([0-9/]+) 轮$","Published $1 cycles"),
@@ -344,7 +344,7 @@ final class Monitor: ObservableObject {
                             progress: job.progress, eta: nil, elapsed: job.elapsed,
                             note: tr("刷新失败 · 上次记录", "Refresh failed · Last known data"), group: job.group,
                             project: job.project, purpose: job.purpose,
-                            resolvedBy: job.resolvedBy, retryOf: job.retryOf)
+                            resolvedBy: job.id.hasPrefix("bg-") && job.resolvedBy?.hasPrefix("bg-") == true ? nil : job.resolvedBy, retryOf: job.retryOf)
                     }
                     snapshot = Snapshot(updated: previous.updated, jobs: rows, errors: [])
                 }
@@ -552,7 +552,7 @@ struct JobDetailRow: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 if let id = job.resolvedBy, !id.isEmpty {
-                    relation(tr("成功补跑", "Resolved by retry"), id: id)
+                    relation(job.state == "resolved" && job.id.hasPrefix("bg-") && id.hasPrefix("bg-") ? tr("验收任务", "Verified by") : tr("成功补跑", "Resolved by retry"), id: id)
                 }
                 if let id = job.retryOf, !id.isEmpty {
                     relation(tr("补跑自", "Retry of"), id: id)

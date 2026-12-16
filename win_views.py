@@ -4,9 +4,10 @@ import math
 import re
 from datetime import datetime
 from html import escape
+from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QPointF, QSortFilterProxyModel, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPainter, QPalette, QPen, QPixmap, QPolygonF
+from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtGui import QColor, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QProgressBar, QPushButton, QTableView, QVBoxLayout, QWidget,
@@ -41,7 +42,7 @@ DIAGNOSTICS = {
     "轮次记录待核实": "Cycle receipts unverified", "最近一轮耗时异常，待核实": "Last cycle unusually slow",
     "本轮耗时超过近期中位数，等待新记录": "Cycle taking longer than usual; waiting for an update",
     "可能超时": "May time out", "预计耗时超过申请时限": "Forecast exceeds the time limit",
-    "未检测到新进度": "No new progress",
+    "未检测到新进度": "No new progress", "已恢复并通过验收": "Recovered and verified",
 }
 DIAGNOSTIC_FORMATS = (
     (r"上次更新 (.+)", r"Last update \1"), (r"已发布 ([0-9/]+) 轮", r"Published \1 cycles"),
@@ -121,8 +122,15 @@ def parse_snapshot(data):
 
 
 def stale_snapshot(snapshot):
-    return dict(snapshot, jobs=[dict(job, state="stale", eta=None, eta_spread=None)
-                                for job in snapshot["jobs"]])
+    jobs = []
+    for job in snapshot["jobs"]:
+        row = dict(job, state="stale", eta=None, eta_spread=None)
+        if job["id"].startswith("bg-") and str(job.get("resolvedBy") or "").startswith("bg-"):
+            row.pop("resolvedBy", None)
+            if isinstance(row.get("note"), str):
+                row["note"] = " · ".join(part for part in re.split(r" · |。", row["note"]) if part and part != "已恢复并通过验收")
+        jobs.append(row)
+    return dict(snapshot, jobs=jobs)
 
 
 def current_snapshot(snapshot, now):
@@ -195,23 +203,7 @@ def notes_for(job, zh, has_eta):
 
 
 def make_icon():
-    icon = QIcon()
-    for size in (16, 20, 24, 32, 48, 64):
-        pixmap = QPixmap(size, size)
-        pixmap.fill(Qt.GlobalColor.transparent)
-        painter = QPainter(pixmap)
-        painter.setRenderHint(QPainter.RenderHint.Antialiasing)
-        painter.scale(size / 64, size / 64)
-        painter.setPen(Qt.PenStyle.NoPen)
-        painter.setBrush(QColor("#075e57"))
-        painter.drawRoundedRect(2, 2, 60, 60, 15, 15)
-        painter.setPen(QPen(QColor("#a7f6e2"), 5, Qt.PenStyle.SolidLine,
-                            Qt.PenCapStyle.RoundCap, Qt.PenJoinStyle.RoundJoin))
-        painter.drawPolyline(QPolygonF([QPointF(12, 38), QPointF(23, 38), QPointF(30, 22),
-                                        QPointF(38, 46), QPointF(45, 29), QPointF(52, 29)]))
-        painter.end()
-        icon.addPixmap(pixmap)
-    return icon
+    return QIcon(str(Path(__file__).resolve().parent / "assets" / "ClusterETA.ico"))
 
 
 def apply_theme(app, dark):
@@ -543,7 +535,10 @@ class Details(QWidget):
         self.job_metrics.setText("   ·   ".join(parts))
         notes = [notes_for(job, zh, eta is not None)]
         if job.get("resolvedBy"):
-            notes.append(tr(zh, f"已由重试 {job['resolvedBy']} 解决", f"Resolved by retry {job['resolvedBy']}"))
+            if job.get("state") == "resolved" and job["id"].startswith("bg-") and str(job["resolvedBy"]).startswith("bg-"):
+                notes.append(tr(zh, f"验收任务 {job['resolvedBy']}", f"Verified by {job['resolvedBy']}"))
+            else:
+                notes.append(tr(zh, f"已由重试 {job['resolvedBy']} 解决", f"Resolved by retry {job['resolvedBy']}"))
         if job.get("retryOf"):
             notes.append(tr(zh, f"重试自 {job['retryOf']}", f"Retry of {job['retryOf']}"))
         self.job_notes.setText(" · ".join(filter(None, notes)))

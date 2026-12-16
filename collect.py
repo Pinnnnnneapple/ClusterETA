@@ -17,7 +17,9 @@ from pathlib import Path
 from identity import identify, label as label_job
 from predict import MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, enrich
 from settings import ConfigError, LOCAL_BACKGROUND_HOST, data_dir, load_config, valid_target
-from sources import background_rows
+from sources import (
+    _background_attempt, _background_binding, _background_hash, _background_verifier, background_rows,
+)
 
 ROOT = Path(__file__).resolve().parent
 
@@ -222,6 +224,40 @@ def background_forecast(row, run, now, stall_seconds):
         row["eta_samples"] = len(seconds_per_unit)
 
 
+def _verified_background_recovery(task, tasks, evidence, observations, now):
+    proof = evidence.get("recovery")
+    if not isinstance(proof, dict) or not _background_hash(proof.get("manifest")):
+        return False
+    verifier = _background_verifier(task, tasks)
+    if verifier is None:
+        return False
+    verifier_id = "bg-" + verifier["id"]
+    checked = observations.get(verifier_id) or {}
+    if (evidence.get("resolvedBy") != verifier_id or checked.get("state") != "completed"
+            or checked.get("verified_recovery") != proof["manifest"]
+            or checked.get("attempt") != _background_attempt(verifier["expected"])):
+        return False
+    identity = dict(host=task["expected"]["host"], pid=proof.get("pid"), started_utc=proof.get("started_utc"))
+    started = _background_binding(identity)
+    if started is None or evidence.get("attempt") != _background_attempt(identity):
+        return False
+    failure, exit_time = proof.get("failure"), checked.get("verified_exit")
+    stamp, verified_stamp = evidence.get("stamp"), checked.get("stamp")
+    if any(type(value) not in (int, float) for value in (failure, stamp, verified_stamp, exit_time)):
+        return False
+    verify_start = _background_binding(verifier["expected"])
+    if (not _background_binding(task["expected"]) <= failure < started <= stamp
+            or not stamp <= verified_stamp <= exit_time <= now + 5
+            or not failure < verify_start <= verified_stamp):
+        return False
+    if identity["pid"] == verifier["expected"]["pid"] and (
+            started == verify_start or not _background_hash(proof.get("parent"))
+            or proof["parent"] != checked.get("verified_parent")):
+        return False
+    return all(type(row.get(key)) is int and row[key] == task["total"]
+               for row in (evidence, checked) for key in ("done", "total"))
+
+
 def background_snapshot(rows, host, cache, now):
     tasks = host.get("backgroundTasks", [])
     known = {"bg-" + task["id"] for task in tasks}
@@ -242,7 +278,8 @@ def background_snapshot(rows, host, cache, now):
         identifier = "bg-" + task["id"]
         evidence = observations.get(identifier) or {}
         state = evidence.get("state")
-        if state not in ("running", "stalled", "failed", "completed", "unknown"):
+        resolved = state == "resolved" and _verified_background_recovery(task, tasks, evidence, observations, now)
+        if not resolved and state not in ("running", "stalled", "failed", "completed", "unknown"):
             evidence = {}
             state = "unknown" if isinstance(rows, list) else "stale"
         row = dict(id=identifier, name=task["name"], host=host["name"], state=state)
@@ -251,6 +288,8 @@ def background_snapshot(rows, host, cache, now):
         unit = task.get("unit") or evidence.get("unit")
         if isinstance(unit, str) and unit:
             row["unit"] = unit
+        if resolved:
+            row.update(resolvedBy=evidence["resolvedBy"], note="已恢复并通过验收")
         attempt, stamp = evidence.get("attempt"), evidence.get("stamp")
         if isinstance(attempt, str) and attempt:
             row["attempt"] = attempt

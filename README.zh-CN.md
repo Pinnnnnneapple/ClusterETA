@@ -88,7 +88,11 @@ open '.build/ClusterETA.app'
 
 ## 后台任务
 
-本机进程使用顶层 `backgroundTasks` 列表，远程进程使用对应主机的 `hosts[].backgroundTasks`。任务状态 JSON 包含 `host`、`pid`、`started_utc`、`updated_utc`、`status`、`done`、`total` 和 `phase`；例如 `done: 25`、`total: 100` 表示 100 个单位中完成 25 个。通过 `expected` 绑定本次运行，通过 `script` 和 `args` 核对进程身份；`exitFile` 使用独立路径记录退出状态。配置 `manifest` 时，清单文件的 SHA-256 必须与状态 JSON 中的 `manifest_sha256` 一致，且状态的 `phase` 必须为 `ready`。每次重试都要重新绑定身份和路径。
+本机进程使用顶层 `backgroundTasks` 列表，远程进程使用对应主机的 `hosts[].backgroundTasks`。任务状态 JSON 包含 `host`、`pid`、`started_utc`、`updated_utc`、`status`、`done`、`total` 和 `phase`。例如 `done: 25`、`total: 100` 表示 100 个单位中完成 25 个。通过 `expected` 绑定本次运行，通过 `script` 和 `args` 核对进程身份。`exitFile` 使用独立路径记录退出状态。配置 `manifest` 时，清单文件的 SHA-256 必须与状态 JSON 中的 `manifest_sha256` 一致，且状态的 `phase` 必须为 `ready`。普通重试请单独绑定新身份和路径。
+
+当前 main 分支可在同一次采集中根据同一台主机上的回执识别恢复。如果接替任务覆盖了原状态文件，请保留原任务的 `expected` 绑定和本次启动专用的 `exitFile`。原退出文件须证明任务在接替和验收开始前已经失败。验收应配置准确的身份以及各自独立的状态和退出文件。两份回执须显示计数已满、状态已完成且清单为 `ready`，并使用相同的清单路径、SHA-256 和总量。回执还须匹配一个已配置的工作摘要或至少两个已配置的工作标识。验收完成时间不得早于接替任务完成时间，验收退出文件须在验收完成时或之后记录成功。
+
+断点续跑可以用同一 PID 写出两份回执。两份回执的启动时间须不同，接替回执须包含 `resumed: true`，双方须记录相同且有效的 `parent_sha256`，配置的工作字段也须相容。
 
 ```json
 {

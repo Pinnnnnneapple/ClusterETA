@@ -1,0 +1,27 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="0 0 1024 1024">
+  <title>ClusterETA</title>
+  <defs>
+    <linearGradient id="tile" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#233d63"/>
+      <stop offset=".58" stop-color="#112541"/>
+      <stop offset="1" stop-color="#0a162b"/>
+    </linearGradient>
+    <linearGradient id="edge" x1="0" x2="1" y1="0" y2="1">
+      <stop stop-color="#547297"/>
+      <stop offset=".53" stop-color="#2c4262"/>
+      <stop offset="1" stop-color="#1c304b"/>
+    </linearGradient>
+    <linearGradient id="progress" gradientUnits="userSpaceOnUse" x1="700" x2="340" y1="252" y2="780">
+      <stop stop-color="#8bebff"/>
+      <stop offset=".48" stop-color="#49cee7"/>
+      <stop offset="1" stop-color="#24d5a5"/>
+    </linearGradient>
+  </defs>
+  <path d="M359 82H665C886 82 942 138 942 359V665C942 886 886 942 665 942H359C138 942 82 886 82 665V359C82 138 138 82 359 82Z"
+        fill="url(#tile)" stroke="url(#edge)" stroke-width="10"/>
+  <circle cx="512" cy="512" r="267" fill="#0d203a" stroke="#344d6d" stroke-width="76"/>
+  <path d="M512 245A267 267 0 1 1 258 595" fill="none" stroke="url(#progress)"
+        stroke-width="76" stroke-linecap="round"/>
+  <path d="M512 371V512L605 568" fill="none" stroke="#f4fbff" stroke-width="68"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

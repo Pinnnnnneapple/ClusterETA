@@ -9,6 +9,7 @@ $build = Join-Path $repo '.build/windows'
 $artifacts = Join-Path $build 'artifacts'
 $dist = Join-Path $build 'dist'
 $bundle = Join-Path $dist 'ClusterETA'
+$icon = Join-Path $repo 'assets/ClusterETA.ico'
 $version = '0.5.0'
 
 $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
@@ -27,6 +28,7 @@ try {
     python -B -c 'import sys, sysconfig; assert sys.version_info[:2] == (3, 12) and sysconfig.get_platform() == "win-amd64", "Windows x64 Python 3.12 is required"'
     python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name ClusterETA `
         --distpath $dist --workpath (Join-Path $build 'work') --specpath $build `
+        --icon $icon --add-data "${icon}:assets" `
         --hidden-import win32timezone `
         --add-data "$(Join-Path $repo 'probe.py'):." --add-data "$(Join-Path $repo 'sources.py'):." windows_app.py
 
@@ -69,7 +71,7 @@ try {
     $portable = Join-Path $artifacts 'ClusterETA-windows-x64-portable.zip'
     $installer = Join-Path $artifacts 'ClusterETA-windows-x64-setup.exe'
     Compress-Archive -LiteralPath $bundle -DestinationPath $portable -Force
-    & $iscc "/DAppVersion=$version" "/DBundleDir=$bundle" "/DArtifactsDir=$artifacts" `
+    & $iscc "/DAppVersion=$version" "/DBundleDir=$bundle" "/DArtifactsDir=$artifacts" "/DAppIcon=$icon" `
         (Join-Path $PSScriptRoot 'ClusterETA.iss')
 
     Get-FileHash -LiteralPath $portable, $installer -Algorithm SHA256 | ForEach-Object {

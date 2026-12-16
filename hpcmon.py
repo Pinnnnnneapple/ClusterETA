@@ -45,7 +45,7 @@ def display(data, now):
         if state == "running" and remaining > 0:
             eta = time.strftime("%m-%d %H:%M", time.localtime(stamp + j["eta"]))
         label = " / ".join(filter(None, [j.get("project"), j.get("purpose") or j["name"]]))
-        if j.get("resolvedBy"):
+        if j.get("resolvedBy") and not (state == "stale" and j["id"].startswith("bg-") and j["resolvedBy"].startswith("bg-")):
             label += " -> " + j["resolvedBy"]
         key = j["host"] + "/" + j["id"]
         # Never render terminal control characters from scheduler text.

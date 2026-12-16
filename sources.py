@@ -58,6 +58,82 @@ def _matches(data, expected):
                for key, value in expected.items())
 
 
+_BACKGROUND_LAUNCH = ("host", "pid", "started_utc")
+_BACKGROUND_RECORD_FIELDS = frozenset(_BACKGROUND_LAUNCH + (
+    "updated_utc", "status", "state", "phase", "done", "total", "progress", "manifest_sha256",
+    "error", "exit_code", "resumed",
+))
+
+
+def _background_attempt(record):
+    identity = json.dumps([record[key] for key in _BACKGROUND_LAUNCH]).encode("ascii")
+    return hashlib.sha256(identity).hexdigest()
+
+
+def _background_binding(expected):
+    if not isinstance(expected, dict):
+        return None
+    host, pid = expected.get("host"), expected.get("pid")
+    if not isinstance(host, str) or not host.strip() or type(pid) is not int or not 0 < pid < (1 << 31):
+        return None
+    try:
+        started = _utc_seconds(expected["started_utc"])
+    except (KeyError, OSError, TypeError, ValueError, OverflowError):
+        return None
+    return started if started > 0 else None
+
+
+def _background_work_fields(expected):
+    return {key: value for key, value in expected.items() if key not in _BACKGROUND_RECORD_FIELDS}
+
+
+def _background_hash(value):
+    return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+def _strong_background_work(fields):
+    values = fields.values()
+    return any(_background_hash(value) for value in values) or sum(
+        type(value) is int or (isinstance(value, str) and bool(value.strip())) for value in values) >= 2
+
+
+def _background_verifier(primary, tasks):
+    """Select an unambiguous verifier from this host's existing configuration."""
+    expected = primary.get("expected")
+    original = _background_binding(expected)
+    total, manifest, exit_file = primary.get("total"), primary.get("manifest"), primary.get("exitFile")
+    if (original is None or type(total) is not int or not 0 < total <= (1 << 53)
+            or not manifest or not exit_file):
+        return None
+    # Require a work digest or multiple meaningful work fields beyond launch identity and progress.
+    primary_work = _background_work_fields(expected)
+    if not _strong_background_work(primary_work):
+        return None
+    candidates = []
+    for task in tasks:
+        if not isinstance(task, dict) or task.get("id") == primary.get("id"):
+            continue
+        if task.get("manifest") != manifest or type(task.get("total")) is not int or task["total"] != total:
+            continue
+        binding = task.get("expected")
+        started = _background_binding(binding)
+        if started is None or started <= original or binding["host"] != expected["host"]:
+            continue
+        if task.get("exitFile"):
+            candidates.append(task)
+    if len(candidates) != 1:
+        return None
+    verifier = candidates[0]
+    verifier_work = _background_work_fields(verifier["expected"])
+    common = {key: value for key, value in verifier_work.items() if key in primary_work}
+    if (verifier_work and not common) or not _matches(primary_work, common):
+        return None
+    paths = [primary.get("file"), verifier.get("file"), exit_file, verifier["exitFile"], manifest]
+    if any(not isinstance(path, str) or not path for path in paths) or len(set(paths)) != len(paths):
+        return None
+    return verifier
+
+
 def _background_exit(path, record, started, now):
     try:
         raw, mtime = _owned_bytes(path, 4096)
@@ -67,15 +143,15 @@ def _background_exit(path, record, started, now):
         return None
     if re.fullmatch(rb"[+-]?\d{1,3}", raw.strip()):
         # Plain exit codes are only supported in launch-specific files.
-        return int(raw)
+        return int(raw), mtime
     data = json.loads(raw)
-    identity = {key: record[key] for key in ("host", "pid", "started_utc")}
+    identity = {key: record[key] for key in _BACKGROUND_LAUNCH}
     if not isinstance(data, dict) or not _matches(data, identity):
         return None
     code = data.get("exit_code")
     if type(code) is not int or not -999 <= code <= 999:
         raise ValueError("invalid exit code")
-    return code
+    return code, mtime
 
 
 def _worker_arguments(argv, script, args):
@@ -198,13 +274,22 @@ def _background_counts(record, target):
     return dict(done=done, total=total)
 
 
-def _read_background(spec, row, now):
+def _read_background(spec, row, now, tasks):
     raw, mtime = _owned_bytes(spec["file"], 1024 * 1024)
     receipt = json.loads(raw)
     expected = spec["expected"]
-    if (not isinstance(receipt, dict) or not isinstance(expected, dict)
-            or "started_utc" not in expected or not _matches(receipt, expected)):
+    if not isinstance(receipt, dict) or not isinstance(expected, dict) or "started_utc" not in expected:
         return
+    verifier = None
+    if not _matches(receipt, expected):
+        verifier = _background_verifier(spec, tasks)
+        fixed = {key: value for key, value in expected.items() if key not in ("pid", "started_utc")}
+        if (verifier is None or not _matches(receipt, fixed)
+                or receipt.get("status") not in ("complete", "completed", "success", "succeeded")
+                or _utc_seconds(receipt["started_utc"]) <= _background_binding(expected)):
+            return
+        # Keep the ordinary observation unknown until an independent verifier is checked.
+        row = dict(state="unknown")
     pid, host = receipt.get("pid"), receipt.get("host")
     local = host == socket.gethostname()
     if (type(pid) is not int or not 0 < pid < (1 << 31) or not isinstance(host, str) or not host
@@ -215,10 +300,9 @@ def _read_background(spec, row, now):
     stamp = _utc_seconds(receipt["updated_utc"])
     if not 0 < started <= stamp <= now + 5:
         return
-    identity = json.dumps([host, pid, receipt["started_utc"]]).encode("ascii")
-    row.update(stamp=stamp, attempt=hashlib.sha256(identity).hexdigest())
+    row.update(stamp=stamp, attempt=_background_attempt(receipt))
     status, phase = receipt.get("status"), receipt.get("phase")
-    code = None
+    code, failure, exit_record = None, None, None
     if status in ("failed", "error") or phase == "failed":
         note = "后台任务报告失败"
         error = receipt.get("error")
@@ -226,8 +310,15 @@ def _read_background(spec, row, now):
                 r"TimeoutExpired: Command '\['bjobs', '-w'\]' timed out after \d+(?:\.\d+)? seconds", error):
             note = "后台任务失败 · 队列查询超时"
         row.update(state="failed", note=note)
+    elif verifier is not None:
+        original_exit = _background_exit(spec["exitFile"], expected, _background_binding(expected), now)
+        if original_exit is None or original_exit[0] == 0 or original_exit[1] >= started:
+            return
+        failure = original_exit[1]
     elif spec.get("exitFile"):
-        code = _background_exit(spec["exitFile"], receipt, started, now)
+        exit_record = _background_exit(spec["exitFile"], receipt, started, now)
+        if exit_record is not None:
+            code = exit_record[0]
         if code is not None and code != 0:
             row.update(state="failed", note="后台任务以非零状态退出")
 
@@ -241,7 +332,7 @@ def _read_background(spec, row, now):
         if spec.get("manifest"):
             digest = receipt.get("manifest_sha256")
             row["note"] = "完成记录的清单待核实"
-            if phase != "ready" or not isinstance(digest, str) or not re.fullmatch(r"[0-9a-f]{64}", digest):
+            if phase != "ready" or not _background_hash(digest):
                 return
             manifest, _ = _owned_bytes(spec["manifest"], 16 * 1024 * 1024)
             if hashlib.sha256(manifest).hexdigest() != digest:
@@ -250,6 +341,9 @@ def _read_background(spec, row, now):
             row["note"] = "缺少完成计数或本次成功退出的凭据"
             return
         row.update(state="completed", note="后台任务完成凭据已核实")
+        if spec.get("manifest"):
+            return dict(row=row, receipt=receipt, started=started, digest=digest, exit=exit_record,
+                        failure=failure, verifier=verifier)
     elif status == "running":
         if code == 0:
             row["note"] = "后台进程已退出，等待完成凭据"
@@ -270,10 +364,63 @@ def _read_background(spec, row, now):
             row.update(state="running", note="已核实后台进程")
 
 
+def _independent_background_files(primary, verifier):
+    paths = [primary["file"], verifier["file"], primary["exitFile"], verifier["exitFile"], primary["manifest"]]
+    files = set()
+    for name in paths:
+        info = Path(name).expanduser().stat()
+        identity = (info.st_dev, info.st_ino)
+        if identity in files:
+            return False
+        files.add(identity)
+    return True
+
+
+def _resolve_background(primary, row, result, results):
+    verifier = result["verifier"]
+    verifier_id = "bg-" + verifier["id"]
+    checked = results.get(verifier_id)
+    replacement = result["row"]
+    if (checked is None or checked["verifier"] is not None or checked["exit"] is None
+            or checked["exit"][0] != 0 or checked["exit"][1] < checked["row"]["stamp"]
+            or checked["started"] <= result["failure"]
+            or checked["digest"] != result["digest"] or checked["row"]["stamp"] < replacement["stamp"]
+            or checked["row"]["attempt"] == replacement["attempt"]):
+        return
+    work = {}
+    for task, other in ((primary, checked), (verifier, result)):
+        receipt = other["receipt"]
+        shared = {key: value for key, value in _background_work_fields(task["expected"]).items() if key in receipt}
+        if not _matches(receipt, shared):
+            return
+        work.update(shared)
+    receipt = result["receipt"]
+    parent = None
+    if receipt["pid"] == checked["receipt"]["pid"]:
+        # A resumed run can write two receipts under one PID for different stages.
+        parent = receipt.get("parent_sha256")
+        if (result["started"] == checked["started"] or receipt.get("resumed") is not True
+                or not _background_hash(parent) or checked["receipt"].get("parent_sha256") != parent):
+            return
+    elif not _strong_background_work(work):
+        return
+    if not _independent_background_files(primary, verifier):
+        return
+    proof = dict(pid=receipt["pid"], started_utc=receipt["started_utc"], failure=result["failure"],
+                 manifest=result["digest"])
+    if parent is not None:
+        proof["parent"] = parent
+        checked["row"]["verified_parent"] = parent
+    row.update(replacement, state="resolved", note="已恢复并通过验收", resolvedBy=verifier_id,
+               recovery=proof)
+    checked["row"].update(verified_recovery=checked["digest"], verified_exit=checked["exit"][1])
+
+
 def background_rows(cfg):
     """Observe configured standalone tasks using local, attempt-specific receipts."""
-    rows = []
-    for spec in cfg.get("backgroundTasks", []):
+    rows, results, seen, replacements = [], {}, set(), []
+    tasks = cfg.get("backgroundTasks", [])
+    for spec in tasks:
         if not isinstance(spec, dict):
             continue
         ident, name = spec.get("id"), spec.get("name")
@@ -283,12 +430,26 @@ def background_rows(cfg):
             continue
         row = dict(id="bg-" + ident, name=name, state="unknown", note="后台状态记录待核实")
         rows.append(row)
+        duplicate = row["id"] in seen
+        seen.add(row["id"])
+        if duplicate:
+            results[row["id"]] = None
         if isinstance(spec.get("unit"), str):
             row["unit"] = spec["unit"]
         try:
-            _read_background(spec, row, time.time())
+            result = _read_background(spec, row, time.time(), tasks)
         except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
             continue
+        if result is not None and not duplicate:
+            results[row["id"]] = result
+            if result["verifier"] is not None:
+                replacements.append((spec, row, result))
+    for spec, row, result in replacements:
+        if results.get(row["id"]) is result:
+            try:
+                _resolve_background(spec, row, result, results)
+            except (OSError, ValueError, TypeError, KeyError, RuntimeError):
+                continue
     return rows
 
 

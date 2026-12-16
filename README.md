@@ -76,7 +76,11 @@ The collector has no submit or cancel actions. It sends a read-only Python probe
 
 ## Background tasks
 
-Use the top-level `backgroundTasks` list for local processes and `hosts[].backgroundTasks` for remote processes. A task reports a JSON status file containing `host`, `pid`, `started_utc`, `updated_utc`, `status`, `done`, `total`, and `phase`; for example, `done: 25` and `total: 100` report 25 of 100 units. Configure `expected` to bind the status to the intended run, and `script` and `args` to verify its process identity. Use a separate `exitFile` path for the exit status. When `manifest` is configured, the file’s SHA-256 must match `manifest_sha256` in the status JSON and the status `phase` must be `ready`. Rebind the identity and paths for each retry.
+Use the top-level `backgroundTasks` list for local processes and `hosts[].backgroundTasks` for remote processes. A task reports a JSON status file containing `host`, `pid`, `started_utc`, `updated_utc`, `status`, `done`, `total`, and `phase`. The values `done: 25` and `total: 100` report 25 of 100 units. Configure `expected` to bind the status to the intended run, and `script` and `args` to verify its process identity. Use a separate `exitFile` path for the exit status. When `manifest` is configured, the file’s SHA-256 must match `manifest_sha256` in the status JSON and the status `phase` must be `ready`. For ordinary retries, bind the new identity and paths separately.
+
+The current main branch can recognize recovery from receipts collected on one host in a single poll. If a replacement overwrites the original status file, keep the original task’s `expected` binding and its launch-specific `exitFile`. That exit must show failure before both the replacement and verification start. Configure verification with its exact identity and its own status and exit files. Both receipts must report completion with full counts and the same `ready` manifest path, SHA-256 and total. They must agree on a configured work digest or at least two configured work identifiers. Verification must finish at or after replacement completion, and its exit file must record success at or after verification finishes.
+
+A resumed run can publish both receipts with the same PID if their start timestamps differ, its replacement receipt reports `resumed: true`, both receipts carry the same valid `parent_sha256`, and their configured work fields are compatible.
 
 ```json
 {

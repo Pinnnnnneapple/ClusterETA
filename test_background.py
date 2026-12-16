@@ -11,6 +11,7 @@ import unittest
 from datetime import datetime, timezone
 from unittest.mock import patch
 
+import collect
 import sources
 
 
@@ -221,6 +222,254 @@ class BackgroundTests(unittest.TestCase):
                      [b"python3", b"-c", b"stage/sample_stage.py", b"--month", b"203010"],
                      [b"python3", b"other.py", b"stage/sample_stage.py", b"--month", b"203010"]):
             self.assertFalse(sources._worker_arguments(argv, "stage/sample_stage.py", ["--month", "203010"]))
+
+
+@unittest.skipUnless(hasattr(os, "O_NOFOLLOW"), "requires receipt ownership checks")
+class BackgroundRecoveryTests(unittest.TestCase):
+    def setUp(self):
+        directory = tempfile.TemporaryDirectory()
+        self.addCleanup(directory.cleanup)
+        self.root = Path(directory.name)
+        self.now = datetime(2030, 10, 1, 12, tzinfo=timezone.utc).timestamp()
+        self.started = self.now - 800
+        self.failed = self.now - 700
+        self.verifier_started = self.now - 600
+        self.replacement_started = self.now - 500
+        self.replacement_done = self.now - 400
+        self.verified = self.now - 300
+        self.verifier_exit = self.now - 200
+        self.month = "203010"
+        self.total = 7
+        self.release = hashlib.sha256(b"offline test release").hexdigest()
+        self.manifest = self.root / "manifest.json"
+        body = b'{"sample-count":7}'
+        self.manifest.write_bytes(body)
+        self.digest = hashlib.sha256(body).hexdigest()
+        self.original = self.task("sample", 101, self.started)
+        self.verifier = self.task("verify", 102, self.verifier_started)
+        self.replacement = self.terminal(self.original["expected"], self.replacement_done,
+                                         pid=103, started_utc=instant(self.replacement_started))
+        self.verification = self.terminal(self.verifier["expected"], self.verified)
+        self.write_status(self.original, self.replacement, self.replacement_done)
+        self.write_status(self.verifier, self.verification, self.verified)
+        self.write_exit(self.original, "1\n", self.failed)
+        self.write_exit(self.verifier, "0\n", self.verifier_exit)
+
+    def task(self, identifier, pid, start):
+        expected = dict(host="sample-node", pid=pid, started_utc=instant(start),
+                        month=self.month, release_sha256=self.release)
+        return dict(id=identifier, name=identifier, file=str(self.root / f"{identifier}.json"),
+                    exitFile=str(self.root / f"{identifier}.exit"), manifest=str(self.manifest),
+                    expected=expected, total=self.total, unit="项", script="sample.py",
+                    args=["--month", self.month])
+
+    def terminal(self, identity, stamp, **updates):
+        receipt = dict(identity, updated_utc=instant(stamp), status="complete", phase="ready",
+                       done=self.total, total=self.total, manifest_sha256=self.digest)
+        return dict(receipt, **updates)
+
+    def write_status(self, task, receipt, stamp):
+        path = Path(task["file"])
+        path.write_text(json.dumps(receipt), encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+
+    def write_exit(self, task, content, stamp):
+        path = Path(task["exitFile"])
+        path.write_text(content, encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+
+    def rows(self, *tasks):
+        with patch.object(sources.time, "time", return_value=self.now):
+            return sources.background_rows({"backgroundTasks": list(tasks)})
+
+    def assert_rejected(self, *tasks):
+        row = next(row for row in self.rows(*tasks) if row["id"] == "bg-sample")
+        self.assertNotEqual(row["state"], "resolved")
+        self.assertNotIn("resolvedBy", row)
+        self.assertNotIn("已恢复并通过验收", row["note"])
+
+    def test_recovery_uses_same_host_verifier_in_either_config_order(self):
+        for tasks in ((self.original, self.verifier), (self.verifier, self.original)):
+            with self.subTest(order=[task["id"] for task in tasks]):
+                rows = self.rows(*tasks)
+                self.assertEqual([row["id"] for row in rows], ["bg-" + task["id"] for task in tasks])
+                original, verifier = (next(row for row in rows if row["id"] == identifier)
+                                      for identifier in ("bg-sample", "bg-verify"))
+                self.assertEqual((original["state"], original["resolvedBy"]), ("resolved", "bg-verify"))
+                self.assertEqual((original["done"], original["total"]), (self.total, self.total))
+                self.assertEqual(verifier["state"], "completed")
+                self.assertNotIn("eta", original)
+                self.assertIn("已恢复并通过验收", original["note"])
+
+    def test_recovery_publishes_no_private_evidence(self):
+        tasks = [self.original, self.verifier]
+        jobs = collect.background_snapshot(self.rows(*tasks), dict(name="offline", backgroundTasks=tasks),
+                                           {}, self.now)
+        original, verifier = jobs
+        self.assertEqual((original["state"], original["resolvedBy"], original["progress"]),
+                         ("resolved", "bg-verify", 1))
+        self.assertEqual(verifier["state"], "completed")
+        self.assertIn("已恢复并通过验收", original["note"])
+        self.assertNotIn("eta", original)
+        payload = json.dumps(jobs)
+        for value in (str(self.root), self.release, self.digest, "verified_recovery"):
+            self.assertNotIn(value, payload)
+        self.assertNotIn("recovery", original)
+
+    def test_replacement_requires_matching_work_and_complete_manifest(self):
+        for changes in (
+            {"month": "203011"}, {"release_sha256": "b" * 64}, {"host": "other-host"},
+            {"done": 8, "total": 8}, {"done": 6}, {"status": "failed"}, {"status": "running"},
+            {"phase": "verify"}, {"manifest_sha256": "x" * 64}, {"manifest_sha256": "0" * 64},
+            {"started_utc": instant(self.started - 1)},
+        ):
+            with self.subTest(changes=changes):
+                self.write_status(self.original, dict(self.replacement, **changes), self.replacement_done)
+                self.assert_rejected(self.original, self.verifier)
+
+    def test_verifier_requires_matching_work_independent_identity_and_complete_manifest(self):
+        for changes in (
+            {"month": "203011"}, {"release_sha256": "b" * 64}, {"host": "other-host"},
+            {"pid": 303}, {"started_utc": instant(self.verifier_started + 1)},
+            {"done": 8, "total": 8}, {"done": 6}, {"status": "failed"}, {"phase": "verify"},
+            {"manifest_sha256": "x" * 64}, {"manifest_sha256": "0" * 64},
+        ):
+            with self.subTest(changes=changes):
+                self.write_status(self.verifier, dict(self.verification, **changes), self.verified)
+                self.assert_rejected(self.original, self.verifier)
+        self.write_status(self.verifier, self.verification, self.verified)
+        self.assert_rejected(self.original, dict(self.verifier, file=self.original["file"]))
+
+    def test_successful_verifier_cannot_resolve_a_different_work_unit(self):
+        for field, value in (("host", "other-host"), ("month", "203011"), ("release_sha256", "b" * 64)):
+            with self.subTest(field=field):
+                verifier = dict(self.verifier, expected=dict(self.verifier["expected"], **{field: value}))
+                self.write_status(verifier, dict(self.verification, **{field: value}), self.verified)
+                original, verified = self.rows(self.original, verifier)
+                self.assertEqual(verified["state"], "completed")
+                self.assertNotEqual(original["state"], "resolved")
+                self.assertNotIn("resolvedBy", original)
+
+        verifier = dict(self.verifier, total=8)
+        self.write_status(verifier, dict(self.verification, done=8, total=8), self.verified)
+        original, verified = self.rows(self.original, verifier)
+        self.assertEqual(verified["state"], "completed")
+        self.assertNotEqual(original["state"], "resolved")
+
+    def test_matching_manifest_without_shared_work_identity_does_not_resolve(self):
+        launch = {key: self.verifier["expected"][key] for key in ("host", "pid", "started_utc")}
+        for case, expected, verification, replacement in (
+            ("missing fields", launch, launch, self.replacement),
+            ("disjoint configured fields", dict(launch, other_sha256=self.release),
+             dict(self.verifier["expected"], other_sha256=self.release),
+             dict(self.replacement, other_sha256=self.release)),
+        ):
+            with self.subTest(case=case):
+                verifier = dict(self.verifier, expected=expected)
+                self.write_status(verifier, self.terminal(verification, self.verified), self.verified)
+                self.write_status(self.original, replacement, self.replacement_done)
+                original, accepted = self.rows(self.original, verifier)
+                self.assertEqual(accepted["state"], "completed")
+                self.assertNotEqual(original["state"], "resolved")
+                self.assertNotIn("resolvedBy", original)
+
+    def test_resumed_replacement_shares_parent_but_requires_distinct_launch(self):
+        launch = {key: self.verifier["expected"][key] for key in ("host", "pid", "started_utc")}
+        verifier = dict(self.verifier, expected=launch)
+        parent = hashlib.sha256(b"offline parent receipt").hexdigest()
+        replacement = dict(self.replacement, pid=launch["pid"], resumed=True, parent_sha256=parent)
+        same_time = launch["started_utc"].replace("+00:00", "Z")
+        for case, receipt, verified_parent, valid in (
+            ("independent launches", replacement, parent, True),
+            ("same launch with alternative UTC spelling", dict(replacement, started_utc=same_time), parent, False),
+            ("conflicting parent", replacement, "f" * 64, False),
+            ("replacement was not resumed", dict(replacement, resumed=False), parent, False),
+        ):
+            with self.subTest(case=case):
+                verified = self.terminal(launch, self.verified, parent_sha256=verified_parent)
+                self.write_status(verifier, verified, self.verified)
+                self.write_status(self.original, receipt, self.replacement_done)
+                tasks = [self.original, verifier]
+                rows = self.rows(*tasks)
+                self.assertEqual(rows[1]["state"], "completed")
+                if valid:
+                    self.assertEqual((rows[0]["state"], rows[0]["resolvedBy"]), ("resolved", "bg-verify"))
+                    jobs = collect.background_snapshot(rows, dict(name="offline", backgroundTasks=tasks),
+                                                       {}, self.now)
+                    self.assertEqual(jobs[0]["state"], "resolved")
+                    self.assertNotIn(parent, json.dumps(jobs))
+                else:
+                    self.assertNotEqual(rows[0]["state"], "resolved")
+                    self.assertNotIn("resolvedBy", rows[0])
+
+    def test_wrong_event_order_does_not_resolve_original(self):
+        for verifier_start, verified in (
+            (self.started - 1, self.verified),
+            (self.failed - 1, self.verified),
+            (self.verifier_started, self.replacement_done - 1),
+        ):
+            with self.subTest(verifier_start=verifier_start, verified=verified):
+                verifier = self.task("verify", 102, verifier_start)
+                self.write_status(verifier, self.terminal(verifier["expected"], verified), verified)
+                self.assert_rejected(self.original, verifier)
+
+    def test_acceptance_can_finish_with_replacement_or_start_after_it(self):
+        for verifier_start, verified in ((self.verifier_started, self.replacement_done),
+                                         (self.replacement_done + 1, self.verified)):
+            with self.subTest(verifier_start=verifier_start, verified=verified):
+                verifier = self.task("verify", 102, verifier_start)
+                self.write_status(verifier, self.terminal(verifier["expected"], verified), verified)
+                original, accepted = self.rows(self.original, verifier)
+                self.assertEqual((original["state"], accepted["state"]), ("resolved", "completed"))
+
+    def test_recovery_requires_original_failure_and_verifier_success_exit(self):
+        cases = (
+            (self.original, None, self.failed), (self.original, "0\n", self.failed),
+            (self.original, "1\n", self.started - 1),
+            (self.original, "1\n", self.replacement_started + 1),
+            (self.original, json.dumps(dict(self.original["expected"], pid=303, exit_code=1)), self.failed),
+            (self.verifier, None, self.verifier_exit), (self.verifier, "1\n", self.verifier_exit),
+            (self.verifier, "0\n", self.verifier_started - 1),
+            (self.verifier, "0\n", self.verified - 1),
+            (self.verifier, json.dumps(dict(self.verifier["expected"], pid=303, exit_code=0)),
+             self.verifier_exit),
+        )
+        for task, content, stamp in cases:
+            with self.subTest(task=task["id"], content=content, stamp=stamp):
+                original_exit = Path(task["exitFile"]).read_text(encoding="utf-8")
+                original_stamp = Path(task["exitFile"]).stat().st_mtime
+                try:
+                    if content is None:
+                        Path(task["exitFile"]).unlink()
+                    else:
+                        self.write_exit(task, content, stamp)
+                    self.assert_rejected(self.original, self.verifier)
+                finally:
+                    self.write_exit(task, original_exit, original_stamp)
+
+    def test_recovery_accepts_exact_structured_exit_receipts(self):
+        self.write_exit(self.original, json.dumps(dict(self.original["expected"], exit_code=2)), self.failed)
+        self.write_exit(self.verifier, json.dumps(dict(self.verifier["expected"], exit_code=0)), self.verifier_exit)
+        original, verifier = self.rows(self.original, self.verifier)
+        self.assertEqual((original["state"], verifier["state"]), ("resolved", "completed"))
+
+    def test_exact_original_failure_is_preserved(self):
+        receipt = self.terminal(self.original["expected"], self.failed, status="failed", phase="failed")
+        self.write_status(self.original, receipt, self.failed)
+        original, verifier = self.rows(self.original, self.verifier)
+        self.assertEqual((original["state"], verifier["state"]), ("failed", "completed"))
+        self.assertNotIn("resolvedBy", original)
+
+    def test_recovery_disappears_when_verifier_is_missing_or_ambiguous(self):
+        original, _ = self.rows(self.original, self.verifier)
+        self.assertEqual(original["state"], "resolved")
+        self.assert_rejected(self.original)
+        duplicate = self.task("verify-again", 104, self.verifier_started + 1)
+        self.write_status(duplicate, self.terminal(duplicate["expected"], self.verified), self.verified)
+        self.write_exit(duplicate, "0\n", self.verifier_exit)
+        self.assert_rejected(self.original, self.verifier, duplicate)
+        Path(self.verifier["file"]).unlink()
+        self.assert_rejected(self.original, self.verifier)
 
 
 if __name__ == "__main__":

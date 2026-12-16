@@ -4,6 +4,7 @@
 <dict>
   <key>CFBundleExecutable</key><string>ClusterETA</string>
   <key>CFBundleIdentifier</key><string>io.github.hpcmonitor.desktop</string>
+  <key>CFBundleIconFile</key><string>ClusterETA.icns</string>
   <key>CFBundleName</key><string>ClusterETA</string>
   <key>CFBundlePackageType</key><string>APPL</string>
   <key>CFBundleVersion</key><string>5</string>

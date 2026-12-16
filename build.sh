@@ -9,6 +9,7 @@ case "${1:-}" in
 esac
 mkdir -p "$bundle/Contents/"{MacOS,Resources}
 install -m 644 Info.plist "$bundle/Contents/"
+install -m 644 assets/ClusterETA.icns "$bundle/Contents/Resources/"
 install -m 644 setup_host.py mcp_server.py demo.py settings.py identity.py collect.py predict.py probe.py sources.py LICENSE "$bundle/Contents/Resources/"
 /usr/bin/python3 -E -S -B demo.py </dev/null > "$bundle/Contents/Resources/demo.json"
 export MACOSX_DEPLOYMENT_TARGET=14.0

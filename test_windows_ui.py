@@ -161,6 +161,25 @@ class WindowsUI(unittest.TestCase):
             self.assertIsNotNone(monitor.snapshot)
             self.assertTrue(monitor.details.refresh_button.isEnabled())
 
+    def test_background_recovery_shows_verifier_and_translates_note(self):
+        monitor = self.monitor(demo=True)
+        self.assertTrue(monitor.start())
+        details = monitor.details
+        job = dict(demo_snapshot(time.time())["jobs"][0], id="bg-original", state="resolved",
+                   resolvedBy="bg-verifier", note="已恢复并通过验收")
+        details.model.zh = False
+        with patch.object(details, "job_at", return_value=job):
+            details.show_job(details.table.currentIndex())
+        self.assertIn("Recovered and verified", details.job_notes.text())
+        self.assertIn("Verified by bg-verifier", details.job_notes.text())
+        self.assertNotIn("retry", details.job_notes.text())
+        stale = stale_snapshot({"jobs": [job]})["jobs"][0]
+        self.assertEqual(state_of(stale), "stale")
+        with patch.object(details, "job_at", return_value=stale):
+            details.show_job(details.table.currentIndex())
+        self.assertNotIn("retry", details.job_notes.text())
+        self.assertNotIn("verified", details.job_notes.text().lower())
+
     def test_state_transitions_are_based_only_on_observed_jobs(self):
         row = {"host": "Orion", "id": "41", "submitted": 111, "name": "sample", "state": "running"}
         observer = Transitions()
