@@ -27,6 +27,7 @@ try {
     python -B -c 'import sys, sysconfig; assert sys.version_info[:2] == (3, 12) and sysconfig.get_platform() == "win-amd64", "Windows x64 Python 3.12 is required"'
     python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name ClusterETA `
         --distpath $dist --workpath (Join-Path $build 'work') --specpath $build `
+        --hidden-import win32timezone `
         --add-data "$(Join-Path $repo 'probe.py'):." --add-data "$(Join-Path $repo 'sources.py'):." windows_app.py
 
     $licenses = Join-Path $bundle 'licenses'

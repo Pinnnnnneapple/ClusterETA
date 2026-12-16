@@ -50,8 +50,20 @@ function Test-Bundle {
             throw "Bundled file not found: $file"
         }
     }
-    Invoke-CheckedProcess -Executable (Join-Path $Directory 'ClusterETA.exe') `
-        -Arguments '--smoke-test' -TimeoutSeconds 45
+    $log = Join-Path $root "smoke-$([guid]::NewGuid().ToString('N')).log"
+    $previousLog = $env:CLUSTERETA_SMOKE_LOG
+    try {
+        $env:CLUSTERETA_SMOKE_LOG = $log
+        Invoke-CheckedProcess -Executable (Join-Path $Directory 'ClusterETA.exe') `
+            -Arguments '--smoke-test' -TimeoutSeconds 45
+    } catch {
+        if (Test-Path -LiteralPath $log -PathType Leaf) {
+            Write-Host (Get-Content -LiteralPath $log -Raw -Encoding utf8)
+        }
+        throw
+    } finally {
+        $env:CLUSTERETA_SMOKE_LOG = $previousLog
+    }
 }
 
 $repo = (Resolve-Path (Join-Path $PSScriptRoot '../..')).Path

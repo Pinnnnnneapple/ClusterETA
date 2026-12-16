@@ -494,6 +494,18 @@ class Monitor(QObject):
             self.tray.setToolTip(APP_NAME + " · " + self.floating.summary.text())
 
 
+def _report_smoke_exception(stage):
+    import traceback
+
+    message = f"{stage} smoke test failed\n{traceback.format_exc()}"
+    if sys.stderr is not None:
+        print(message, file=sys.stderr)
+    log = os.environ.get("CLUSTERETA_SMOKE_LOG")
+    if log:
+        with Path(log).open("x", encoding="utf-8") as stream:
+            stream.write(message)
+
+
 def smoke_test(app, directory):
     monitor = Monitor(app, directory=directory, tray_enabled=False)
     result = 1
@@ -538,9 +550,8 @@ def smoke_test(app, directory):
                     (directory.exists() and any(directory.iterdir()))):
                 return
             result = 0
-        except Exception as exc:
-            if sys.stderr is not None:
-                print(f"Smoke test failed: {exc}", file=sys.stderr)
+        except Exception:
+            _report_smoke_exception("UI")
         finally:
             monitor.clock.stop()
             monitor.details.hide()
@@ -629,12 +640,23 @@ def collection_smoke(directory):
             collect.subprocess, "run", side_effect=fake_ssh) as ssh:
         result = parse_snapshot(collect.main())
     jobs = {job["id"]: job for job in result["jobs"]}
-    if (ssh.call_count != 1 or result["errors"] or set(jobs) != {"17", "bg-smoke-remote", "bg-smoke-local"}
-            or jobs["17"]["state"] != "queued"
-            or (jobs["bg-smoke-remote"]["state"], jobs["bg-smoke-remote"].get("progress")) != ("running", 0.75)
-            or (jobs["bg-smoke-local"]["state"], jobs["bg-smoke-local"].get("progress")) != ("running", 0.5)
-            or not (directory / "snapshot.json").is_file()):
-        raise ValueError("Unexpected collection smoke result")
+    if ssh.call_count != 1 or set(jobs) != {"17", "bg-smoke-remote", "bg-smoke-local"}:
+        raise ValueError(f"Collection smoke got {ssh.call_count} SSH calls and job IDs {sorted(jobs)}")
+    if result["errors"]:
+        raise ValueError(f"Collection smoke reported {result['errors']}")
+    for job_id, expected in (
+            ("17", ("queued", None)), ("bg-smoke-remote", ("running", 0.75)), ("bg-smoke-local", ("running", 0.5))):
+        job = jobs[job_id]
+        actual = (job["state"], job.get("progress"))
+        if actual != expected:
+            if job_id == "bg-smoke-local":
+                # Surface receipt API errors that the collector presents as an unknown state.
+                from sources import _owned_bytes
+
+                _owned_bytes(receipt, len(body))
+            raise ValueError(f"Collection smoke got {actual} for {job_id}, expected {expected}. {job.get('note', '')}")
+    if not (directory / "snapshot.json").is_file():
+        raise OSError("Collection smoke snapshot was not written")
 
 
 def make_app():
@@ -656,7 +678,9 @@ def main(argv=None):
         original = {variable: os.environ.get(variable) for variable in variables}
         try:
             with tempfile.TemporaryDirectory(prefix="clustereta-smoke-") as root:
-                home, directory = Path(root) / "home", Path(root) / "data"
+                # The collector checks Windows handle paths against their canonical spelling.
+                root = Path(root).resolve(strict=True)
+                home, directory = root / "home", root / "data"
                 home.mkdir()
                 os.environ.update(HOME=str(home), USERPROFILE=str(home), HPC_DATA=str(directory),
                                   QT_QPA_PLATFORM="offscreen")
@@ -665,9 +689,8 @@ def main(argv=None):
                     return result
                 try:
                     collection_smoke(directory)
-                except Exception as exc:
-                    if sys.stderr is not None:
-                        print(f"Collection smoke test failed: {exc}", file=sys.stderr)
+                except Exception:
+                    _report_smoke_exception("Collection")
                     return 2
                 return 0
         finally:
