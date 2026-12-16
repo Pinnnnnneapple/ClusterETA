@@ -305,8 +305,8 @@ struct SetupView: View {
         VStack(alignment: .leading, spacing: 9) {
             Text(tr("Log-based progress", "从日志读取进度"))
                 .font(.callout.weight(.semibold))
-            Text(tr("Use a new log for each run. Its last line should show progress. Clear all three fields to remove this rule.",
-                    "每次运行使用新日志，最后一行需显示进度。只填工作目录里的文件名。清空三项可移除规则。"))
+            Text(tr("Use a new log for each run. End the last line with a counter and a newline. Clear all three fields to remove this rule.",
+                    "每次运行使用新日志，最后一行以计数和换行符结尾。只填工作目录里的文件名。清空三项可移除规则。"))
                 .foregroundStyle(.secondary)
                 .fixedSize(horizontal: false, vertical: true)
             Grid(alignment: .leading, horizontalSpacing: 10, verticalSpacing: 8) {

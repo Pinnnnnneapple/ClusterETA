@@ -85,6 +85,13 @@ class LogProgressTests(unittest.TestCase):
                          (23, 100, self.now))
         self.assertNotIn("done", self.observe(dict(self.job, name="Train-cpu")))
 
+    def test_require_complete_counter(self):
+        for line in ("Step 1/1,000\n", "Step 1/1", "Step 1/1 000\n", "Step 1/1.5\n"):
+            self.write_log(line)
+            self.assertNotIn("done", self.observe())
+        self.write_log("Step 1/100\r\n")
+        self.assertEqual(self.observe()["total"], 100)
+
     def test_old_counter_in_append_log_is_not_progress(self):
         self.write_log("Step 90/100\n\n")
         self.assertNotIn("done", self.observe())
@@ -96,7 +103,7 @@ class LogProgressTests(unittest.TestCase):
     def test_marker_is_literal_and_tail_is_bounded(self):
         self.config["logRule"] = dict(RULE, marker="Training.Step")
         self.write_log("Training.Step 1/100\n" + "x" * 256 + "\n"
-                       "TrainingXStep 10/100\nTraining.Step 23/100")
+                       "TrainingXStep 10/100\nTraining.Step 23/100\n")
         with patch.object(probe, "LOG_TAIL", 64):
             self.assertEqual(self.observe()["done"], 23)
             self.write_log("Training.Step 12/100\n" + "x" * 256 + "\n")

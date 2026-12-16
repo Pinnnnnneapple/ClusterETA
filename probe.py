@@ -596,7 +596,7 @@ def _log_progress(cwd, name, line_pattern, fresh_after):
         tail, stamp = _file_excerpt(directory, name, LOG_TAIL, fresh_after, owned=True)
     finally:
         os.close(directory)
-    if tail:
+    if tail and tail.endswith("\n"):
         # File mtime cannot establish the age of a counter on an earlier line.
         latest = tail.splitlines()
         if not latest:
@@ -678,7 +678,7 @@ def probe(config):
             raise ProbeError("logRule " + error)
         line_pattern = re.compile(
             r"(?<!\w)" + re.escape(log_rule["marker"]) + r"(?:[ \t]*:[ \t]*|[ \t]+)"
-            r"([0-9]{1,12})[ \t]*/[ \t]*([0-9]{1,12})(?![\w/]|\.[0-9])"
+            r"([0-9]{1,12})[ \t]*/[ \t]*([0-9]{1,12})[ \t]*\Z"
         )
     jobs = adapter(username)
     config["detected"] = scheduler

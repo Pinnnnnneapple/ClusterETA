@@ -139,7 +139,7 @@ def handle(req):
         record["logRule"] = rule
     else:
         record.pop("logRule",None)
-    selected = check_host(host)
+    selected = host["scheduler"] if existing else check_host(host)
     if selected not in SCHEDULERS:
         return dict(status=selected)
     record["scheduler"] = selected

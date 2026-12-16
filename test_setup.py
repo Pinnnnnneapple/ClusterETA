@@ -82,6 +82,17 @@ class OnboardingTests(unittest.TestCase):
             self.assertEqual(edited,h)
             self.assertNotIn("identity",setup.handle({"action":"list"})["hosts"][0])
 
+    def test_offline_rule_edit(self):
+        self.config.parent.mkdir()
+        host = dict(name="Lab", target="lab", scheduler="pbs")
+        self.config.write_text(json.dumps(dict(hosts=[host])))
+        with patch.object(setup,"check_host",return_value="ssh") as check:
+            req = dict(action="save",existing="Lab")
+            self.assertEqual(setup.handle(dict(req,file="run.log",pattern="*",marker="Step"))["status"],"ok")
+            self.assertEqual(setup.handle(req)["status"],"ok")
+            check.assert_not_called()
+        self.assertEqual(json.loads(self.config.read_text())["hosts"],[host])
+
     def test_racing_change_is_preserved(self):
         self.config.parent.mkdir()
         self.config.write_text(json.dumps(dict(hosts=[dict(name="other",target="o",scheduler="pbs")])))
