@@ -1,0 +1,7 @@
+{
+  "hosts": [
+    {"name":"Lab","target":"lab-login","scheduler":"slurm","workloads":{"forecast":"domain-a-48h-v1"}},
+    {"name":"Campus","target":"campus-login","scheduler":"lsf","wrf":{"12345":"/path/to/run"}},
+    {"name":"Test","target":"test-login","scheduler":"pbs"}
+  ]
+}

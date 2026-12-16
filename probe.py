@@ -1,0 +1,538 @@
+"""Read-only scheduler and WRF status probe. Requires Python 3.6 on the cluster."""
+
+import getpass
+import json
+import os
+import re
+import selectors
+import signal
+import stat
+import subprocess
+import time
+from collections import Counter
+from datetime import datetime
+
+
+COMMAND_TIMEOUT = 7
+COMMAND_LIMIT = 2 * 1024 * 1024
+NAMELIST_LIMIT = 64 * 1024
+LOG_TAIL = 64 * 1024
+MAX_WRF_JOBS = 128
+LSF_FORMAT = (
+    "jobid jobindex stat submit_time start_time run_time slots exec_cwd job_name "
+    "delimiter='|'"
+)
+PBS_ID = re.compile(r"\d+(?:\[[\d,: %\-]*\])?(?:\.[\w.-]+)?(?:@[\w.-]+)?")
+LSF_ID = re.compile(r"\d+(?:\[[\d,:%\-]+\])?(?:@[\w.-]+)?")
+SLURM_ID = re.compile(r"\d+(?:_\d+|_\[[\d,:%\-]+\]|\+\d+)?")
+STATES = {
+    "lsf": {
+        "RUN": "running", "PEND": "queued", "WAIT": "queued", "FWD_PEND": "queued",
+        "PSUSP": "paused", "USUSP": "paused", "SSUSP": "paused",
+        "DONE": "completed", "EXIT": "failed", "ZOMBI": "failed",
+    },
+    "pbs": {
+        "R": "running", "E": "running", "Q": "queued", "W": "queued",
+        "T": "queued", "H": "paused", "S": "paused", "U": "paused",
+    },
+    "slurm": {
+        "RUNNING": "running", "COMPLETING": "running", "SIGNALING": "running",
+        "STAGE_OUT": "running", "PENDING": "queued", "CONFIGURING": "queued",
+        "REQUEUED": "queued", "REQUEUE_FED": "queued", "RESIZING": "running",
+        "SUSPENDED": "paused", "STOPPED": "paused", "REQUEUE_HOLD": "paused",
+        "COMPLETED": "completed", "BOOT_FAIL": "failed", "CANCELLED": "failed",
+        "DEADLINE": "failed", "FAILED": "failed", "NODE_FAIL": "failed",
+        "OUT_OF_MEMORY": "failed", "PREEMPTED": "failed", "REVOKED": "failed",
+        "SPECIAL_EXIT": "failed", "TIMEOUT": "failed",
+    },
+}
+EMPTY_LSF = {"no job found", "no unfinished job found"}
+
+
+class ProbeError(RuntimeError):
+    """The scheduler did not supply a trustworthy snapshot."""
+
+
+class CommandExit(ProbeError):
+    def __init__(self, tool, code, diagnostic):
+        self.diagnostic = diagnostic
+        super().__init__("{} exited {}{}".format(
+            tool, code, " (" + diagnostic + ")" if diagnostic else ""
+        ))
+
+
+def _query(argv):
+    """Bound stdout and stderr jointly without temporary files or a shell."""
+    env = dict(os.environ, LC_ALL="C", SLURM_TIME_FORMAT="standard")
+    for key in ("SACCT_FORMAT", "SACCT_FEDERATION", "SLURM_CLUSTERS", "SQUEUE_FORMAT",
+                "SQUEUE_FORMAT2", "SQUEUE_FEDERATION", "LSB_BJOBS_FORMAT"):
+        env.pop(key, None)
+    tool = argv[0]
+    buffers = [bytearray(), bytearray()]
+    deadline = time.monotonic() + COMMAND_TIMEOUT
+    try:
+        with subprocess.Popen(argv, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                              stderr=subprocess.PIPE, env=env, start_new_session=True) as proc:
+            try:
+                with selectors.DefaultSelector() as selector:
+                    selector.register(proc.stdout, selectors.EVENT_READ, 0)
+                    selector.register(proc.stderr, selectors.EVENT_READ, 1)
+                    while selector.get_map():
+                        remaining = deadline - time.monotonic()
+                        if remaining <= 0:
+                            raise subprocess.TimeoutExpired(argv, COMMAND_TIMEOUT)
+                        for key, _ in selector.select(remaining):
+                            data = os.read(key.fd, 32768)
+                            if not data:
+                                selector.unregister(key.fd)
+                                continue
+                            buffers[key.data].extend(data)
+                            if sum(map(len, buffers)) > COMMAND_LIMIT:
+                                raise ProbeError("{} output exceeded the limit".format(tool))
+                code = proc.wait(timeout=max(0, deadline - time.monotonic()))
+            except BaseException:
+                try:
+                    os.killpg(proc.pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
+                raise
+    except subprocess.TimeoutExpired:
+        raise ProbeError("{} timed out".format(tool))
+    except OSError as exc:
+        raise ProbeError("{} unavailable ({})".format(tool, exc.strerror))
+    stdout, stderr = (buffer.decode("utf-8", errors="replace") for buffer in buffers)
+    message = " ".join(("{} {}".format(stdout, stderr)).split()).rstrip(".").lower()
+    if tool == "bjobs" and message in EMPTY_LSF:
+        return ""
+    if code:
+        diagnostic = " ".join((stderr or stdout).split())[:160]
+        raise CommandExit(tool, code, diagnostic)
+    if not stdout.strip() and stderr.strip():
+        raise ProbeError("{} produced diagnostics without a snapshot".format(tool))
+    return stdout
+
+
+def _field(value):
+    if value.lower() in {"", "-", "--", "n/a", "none", "unknown", "not set", "(null)"}:
+        return ""
+    return value
+
+
+def _wall_seconds(value):
+    value = value.strip()
+    if re.fullmatch(r"\d{1,12}", value):
+        return int(value)
+    match = re.fullmatch(r"(?:(\d{1,8})-)?(\d{1,8}):(\d{2})(?::(\d{2}))?", value)
+    if not match:
+        return None
+    days, first, second, third = match.groups()
+    if third is None and days is None:
+        minutes, seconds = int(first), int(second)
+        return 60 * minutes + seconds if seconds < 60 else None
+    if third is None:
+        return None
+    hours, minutes, seconds = int(first), int(second), int(third)
+    if minutes >= 60 or seconds >= 60:
+        return None
+    return int(days or 0) * 86400 + hours * 3600 + minutes * 60 + seconds
+
+
+def _clock(value):
+    """Parse local scheduler time, returning epoch and displayed precision."""
+    value = _field(" ".join(value.split()))
+    if re.fullmatch(r"\d{9,11}", value):
+        return int(value), 1
+    for form, precise in (
+        ("%Y-%m-%dT%H:%M:%S", 1), ("%Y-%m-%d %H:%M:%S", 1),
+        ("%a %b %d %H:%M:%S %Y", 1), ("%b %d %H:%M:%S %Y", 1),
+        ("%a %b %d %H:%M %Y", 60), ("%b %d %H:%M %Y", 60),
+        ("%b %d %H:%M:%S", 1), ("%b %d %H:%M", 60),
+        ("%m/%d-%H:%M", 60),
+    ):
+        try:
+            if "%Y" in form:
+                event = datetime.strptime(value, form)
+            else:
+                year = datetime.now().year
+                event = datetime.strptime("{} {}".format(year, value), "%Y " + form)
+                if event.timestamp() > time.time() + 300:
+                    event = event.replace(year=year - 1)
+            return int(event.timestamp()), precise
+        except (ValueError, OverflowError, OSError):
+            continue
+    return None, None
+
+
+def _job(jid, name, state, submit="", start="", run="", elapsed=None, resources="", cwd="",
+         limit=None):
+    job = {"id": jid, "name": name, "state": state}
+    start_epoch, precision = _clock(start)
+    if start_epoch is not None and state != "queued":
+        job["start_hint"] = str(start_epoch)
+        # A minute-resolution timestamp only proves freshness after that minute.
+        job["_fresh_after"] = start_epoch + (60 if precision == 60 else 0)
+    if state == "queued":
+        start = ""
+    attempt = [_field(value) for value in (submit, start, run)]
+    if any(attempt):
+        job["attempt"] = "|".join(attempt)
+    if elapsed is not None:
+        job["elapsed"] = elapsed
+    elif start_epoch is not None and state == "running":
+        job["elapsed"] = max(0, int(time.time()) - start_epoch)
+    if resources:
+        job["resources"] = resources
+    if limit is not None and limit > 0:
+        job["limit"] = limit
+    if cwd.startswith("/") and "\0" not in cwd:
+        job["cwd"] = cwd
+    return job
+
+
+def _lsf_id(jid, array_index, name):
+    if not LSF_ID.fullmatch(jid):
+        raise ProbeError("bjobs returned an invalid job ID")
+    if "[" not in jid:
+        suffix = re.search(r"\[([\d,:%\-]+)\]$", name)
+        index = array_index if re.fullmatch(r"[1-9]\d*", array_index) else ""
+        if not index and suffix:
+            index = suffix.group(1)
+        if index:
+            base, marker, cluster = jid.partition("@")
+            jid = "{}[{}]{}{}".format(base, index, marker, cluster)
+    return jid
+
+
+def _lsf_jobs(output, wide=False):
+    jobs = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        if wide:
+            if line.split()[:1] == ["JOBID"]:
+                continue
+            fields = line.split(maxsplit=6)
+            if len(fields) != 7:
+                raise ProbeError("unexpected bjobs wide format")
+            jid, _, raw, queue, _, _, name_time = fields
+            # In the wide listing SUBMIT_TIME starts with a C-locale month.
+            match = re.fullmatch(
+                r"(.*?)\s+((?:Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)"
+                r"\s+\d{1,2}\s+\d\d:\d\d(?::\d\d)?(?:\s+\d{4})?)",
+                name_time,
+            )
+            if match:
+                name, submit = match.groups()
+            else:
+                name, submit = name_time, ""
+            index, start, elapsed, cwd = "", "", None, ""
+            resources = "queue=" + queue if _field(queue) else ""
+        else:
+            fields = [part.strip() for part in line.split("|")]
+            if len(fields) == 1:
+                fields = line.split(maxsplit=2)
+            if len(fields) == 3:  # Older site-specific jobid/stat/name format.
+                jid, raw, name = fields
+                submit = index = start = cwd = resources = ""
+                elapsed = None
+            elif len(fields) == 9:
+                jid, index, raw, submit, start, runtime, slots, cwd, name = fields
+                elapsed = _wall_seconds(runtime)
+                resources = "slots=" + slots if re.fullmatch(r"[1-9]\d*", slots) else ""
+            else:
+                raise ProbeError("unexpected bjobs custom format")
+        if not name or not re.fullmatch(r"[A-Z_]+", raw):
+            raise ProbeError("unexpected bjobs job record")
+        state = STATES["lsf"].get(raw, "unknown")
+        jobs.append(_job(_lsf_id(jid, index, name), name, state, submit, start,
+                         elapsed=elapsed, resources=resources, cwd=cwd))
+    return jobs
+
+
+def _lsf():
+    try:
+        return _lsf_jobs(_query(["bjobs", "-a", "-noheader", "-o", LSF_FORMAT]))
+    except CommandExit:
+        return _lsf_jobs(_query(["bjobs", "-a", "-w"]), wide=True)
+
+
+def _pbs_state(raw, exit_status):
+    if raw in {"C", "F", "X"}:
+        if re.fullmatch(r"[+-]?\d{1,12}", exit_status):
+            return "completed" if int(exit_status) == 0 else "failed"
+        return "unknown"
+    return STATES["pbs"].get(raw, "unknown")
+
+
+def _pbs_jobs(output, username):
+    jobs = []
+    sections = re.split(r"(?m)^Job Id:[ \t]*", output)
+    if len(sections) == 1:
+        # Some PBS clients give the -u table when -f and -u are combined.
+        for line in output.splitlines():
+            words = line.split()
+            if (not words or re.fullmatch(r"[\w.-]+:", line.strip())
+                    or words[:2] == ["Job", "ID"] or words[0] == "Req'd"
+                    or re.fullmatch(r"[-\s]+", line)):
+                continue
+            if len(words) != 11 or not PBS_ID.fullmatch(words[0]):
+                raise ProbeError("unexpected qstat format")
+            jid, owner, queue, name, _, nodes, cpus, memory, _, raw, _ = words
+            if owner != username:
+                continue
+            # This view shares the time columns between CPU and wall time.
+            jobs.append(_job(jid, name, _pbs_state(raw, ""),
+                             resources="queue={},nodes={},cpus={},memory={}".format(
+                                 queue, nodes, cpus, memory)))
+        return jobs
+    if sections[0].strip():
+        raise ProbeError("unexpected qstat preamble")
+    for block in sections[1:]:
+        lines = block.splitlines()
+        jid = lines[0].strip() if lines else ""
+        if not PBS_ID.fullmatch(jid):
+            raise ProbeError("qstat returned an invalid job ID")
+        fields = {}
+        key = None
+        for line in lines[1:]:
+            match = re.fullmatch(r"\s+([\w.]+)\s+=\s*(.*)", line)
+            if match:
+                key, value = match.groups()
+                fields[key] = value
+            elif key and line[:1].isspace():
+                fields[key] += line.strip()
+        owner = fields.get("Job_Owner", "").split("@", 1)[0]
+        if owner and owner != username:
+            continue
+        name, raw = fields.get("Job_Name"), fields.get("job_state")
+        if not name or not raw:
+            raise ProbeError("incomplete qstat job record")
+        state = _pbs_state(raw, fields.get("Exit_status", fields.get("exit_status", "")))
+        workdir = re.search(r"(?:^|,)PBS_O_WORKDIR=((?:\\.|[^,\\])*)", fields.get("Variable_List", ""))
+        cwd = fields.get("init_work_dir", "") or (
+            re.sub(r"\\([,\\])", r"\1", workdir.group(1)) if workdir else ""
+        )
+        resources = ",".join("{}={}".format(key, fields.get("Resource_List." + key))
+                             for key in ("nodect", "ncpus", "nodes", "select", "mem")
+                             if fields.get("Resource_List." + key))
+        jobs.append(_job(jid, name, state, fields.get("ctime", fields.get("qtime", "")),
+                         fields.get("stime", ""), fields.get("run_count", ""),
+                         _wall_seconds(fields.get("resources_used.walltime", "")),
+                         resources, cwd,
+                         _wall_seconds(fields.get("Resource_List.walltime", ""))))
+    return jobs
+
+
+def _pbs(username):
+    current = _pbs_jobs(_query(["qstat", "-f", "-u", username]), username)
+    try:
+        # OpenPBS needs -w with -f and -u to preserve the full job attributes.
+        history = _pbs_jobs(_query(["qstat", "-x", "-f", "-u", username, "-w"]), username)
+    except ProbeError:
+        return current
+    details = {job["id"]: job for job in history}
+    current = [details[job["id"]] if job["id"] in details
+               and "attempt" not in job and details[job["id"]]["state"] == job["state"]
+               else job for job in current]
+    existing = {job["id"] for job in current}
+    return current + [job for job in history if job["id"] not in existing
+                      and job["state"] in {"completed", "failed"}]
+
+
+def _slurm_jobs(output, accounting=False):
+    jobs = []
+    for line in output.splitlines():
+        if not line.strip():
+            continue
+        fields = [part.strip() for part in line.split("|")]
+        if len(fields) != 10:
+            raise ProbeError("unexpected {} format".format("sacct" if accounting else "squeue"))
+        jid, raw, submit, start, runtime, cpus, nodes, wall, cwd, name = fields
+        if accounting and "." in jid:
+            continue
+        if not SLURM_ID.fullmatch(jid) or not name or not raw:
+            raise ProbeError("unexpected Slurm job record")
+        state = STATES["slurm"].get(raw.split()[0].rstrip("+"), "unknown")
+        resources = ",".join("{}={}".format(key, count)
+                             for key, count in (("nodes", nodes), ("cpus", cpus))
+                             if re.fullmatch(r"[1-9]\d*", count))
+        jobs.append(_job(jid, name, state, submit, start,
+                         elapsed=_wall_seconds(runtime), resources=resources, cwd=cwd,
+                         limit=_wall_seconds(wall)))
+    return jobs
+
+
+def _slurm(username):
+    current = _slurm_jobs(_query([
+        "squeue", "--array", "--noheader", "--states=all", "--user=" + username,
+        "--format=%i|%T|%V|%S|%M|%C|%D|%l|%Z|%j",
+    ]))
+    try:
+        recent = _slurm_jobs(_query([
+            "sacct", "--allocations", "--noheader", "--parsable2", "--user=" + username,
+            "--starttime=" + datetime.fromtimestamp(time.time() - 86400).strftime("%Y-%m-%dT%H:%M:%S"),
+            "--format=JobID%100,State%32,Submit,Start,ElapsedRaw,AllocCPUS,NNodes,Timelimit,WorkDir%4096,JobName%4096",
+        ]), accounting=True)
+    except ProbeError:
+        return current
+    existing = {job["id"] for job in current}
+    return current + [job for job in recent if job["id"] not in existing
+                      and job["state"] in {"completed", "failed"}]
+
+
+def _safe_open(path, parent=None, directory=False):
+    flags = os.O_RDONLY | os.O_NONBLOCK | os.O_NOFOLLOW
+    if directory:
+        flags |= os.O_DIRECTORY
+    return os.open(path, flags, dir_fd=parent)
+
+
+def _open_wrf_dir(cwd):
+    # Open each component relative to the previous fd so path swaps and symlinks
+    # cannot redirect the reads after validation.
+    elements = cwd.split("/")[1:]
+    if not cwd.startswith("/") or ".." in elements or len(elements) > 64:
+        raise ValueError("unsafe WRF directory")
+    fd = _safe_open("/", directory=True)
+    try:
+        for part in elements:
+            if part in {"", "."}:
+                continue
+            child = _safe_open(part, parent=fd, directory=True)
+            os.close(fd)
+            fd = child
+    except BaseException:
+        os.close(fd)
+        raise
+    return fd
+
+
+def _file_excerpt(parent, name, limit, fresh_after=None):
+    with os.fdopen(_safe_open(name, parent=parent), "rb") as stream:
+        before = os.fstat(stream.fileno())
+        if not stat.S_ISREG(before.st_mode) or (fresh_after is not None and before.st_nlink != 1):
+            return None, None
+        if fresh_after is None:
+            if before.st_size > limit:
+                return None, None
+        elif not fresh_after <= before.st_mtime <= time.time() + 2:
+            return None, None
+        offset = max(0, before.st_size - limit)
+        stream.seek(offset)
+        data = stream.read(min(limit, before.st_size))
+        after = os.fstat(stream.fileno())
+        if after.st_size < before.st_size:
+            return None, None
+        if (after.st_mtime_ns != before.st_mtime_ns
+                and (fresh_after is None or after.st_size == before.st_size)):
+            return None, None
+    if offset:
+        data = data.partition(b"\n")[2]  # The first line may start mid-record.
+    return data.decode("utf-8", errors="replace"), before.st_mtime
+
+
+def _namelist(text):
+    block = re.search(r"(?is)&time_control\b(.*?)(?:^\s*/|&end\b|\Z)",
+                      re.sub(r"!.*", "", text), re.MULTILINE)
+    if not block:
+        return None, None
+    fields = {}
+    for key, repeated, value in re.findall(
+        r"(?i)\b((?:start_|end_|run_)\w+)\s*=\s*(?:(\d+)\s*\*\s*)?([+-]?\d{1,9})\b",
+        block.group(1),
+    ):
+        if repeated == "0":
+            return None, None
+        fields[key.lower()] = int(value)
+
+    def date(prefix):
+        dates = [fields[prefix + "_" + unit] for unit in ("year", "month", "day")]
+        clock = [fields.get(prefix + "_" + unit, 0) for unit in ("hour", "minute", "second")]
+        return datetime(*(dates + clock))
+
+    start = date("start")
+    pieces = [fields.get("run_" + unit, 0) for unit in ("days", "hours", "minutes", "seconds")]
+    if any(piece < 0 for piece in pieces):
+        return None, None
+    length = sum(part * factor for part, factor in zip(pieces, (86400, 3600, 60, 1)))
+    if not length:
+        length = int((date("end") - start).total_seconds())
+    return start, length
+
+
+def _wrf(cwd, fresh_after):
+    directory = _open_wrf_dir(cwd)
+    try:
+        namelist, _ = _file_excerpt(directory, "namelist.input", NAMELIST_LIMIT)
+        if not namelist:
+            return {}
+        start, total = _namelist(namelist)
+        if not start or total <= 0:
+            return {}
+        progress = []
+        for name in ("rsl.out.0000", "rsl.error.0000"):
+            try:
+                tail, stamp = _file_excerpt(directory, name, LOG_TAIL, fresh_after)
+            except OSError:
+                continue
+            if not tail:
+                continue
+            # Model timestamps are independent of the cluster's local timezone.
+            matches = re.findall(
+                r"Timing for main:\s*time\s+(\d{4}-\d\d-\d\d_\d\d:\d\d:\d\d)"
+                r"\s+on domain\s+0*1\s*:",
+                tail,
+            )
+            for value in reversed(matches):
+                try:
+                    simulated = datetime.strptime(value, "%Y-%m-%d_%H:%M:%S")
+                except ValueError:
+                    continue
+                done = int((simulated - start).total_seconds())
+                if 0 <= done <= total:
+                    progress.append((done, stamp))
+                    break
+        if progress:
+            done, stamp = max(progress)
+            return {"done": done, "total": total, "stamp": stamp}
+        return {}
+    finally:
+        os.close(directory)
+
+
+def probe(config):
+    """Return scheduler jobs, with WRF progress when verified against the start."""
+    scheduler = config.get("scheduler")
+    username = getpass.getuser()
+    if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
+        raise ProbeError("invalid scheduler account name")
+    if scheduler == "lsf":
+        jobs = _lsf()
+    elif scheduler == "pbs":
+        jobs = _pbs(username)
+    elif scheduler == "slurm":
+        jobs = _slurm(username)
+    else:
+        raise ProbeError("unsupported scheduler")
+
+    overrides = config.get("wrf", {})
+    running_paths = {}
+    for job in jobs:
+        if job["state"] in {"running", "paused"}:
+            cwd = overrides.get(job["id"], job.get("cwd"))
+            if isinstance(cwd, str) and cwd.startswith("/") and ".." not in cwd.split("/"):
+                running_paths[job["id"]] = os.path.normpath("/" + cwd.lstrip("/"))
+    usage = Counter(running_paths.values())
+    examined = 0
+    for job in jobs:
+        fresh_after = job.pop("_fresh_after", None)
+        cwd = running_paths.get(job["id"])
+        if (job["state"] != "running" or fresh_after is None or not cwd
+                or usage[cwd] != 1 or examined >= MAX_WRF_JOBS):
+            continue
+        examined += 1
+        try:
+            job.update(_wrf(cwd, fresh_after))
+        except (OSError, ValueError, KeyError, OverflowError):
+            pass
+    return jobs

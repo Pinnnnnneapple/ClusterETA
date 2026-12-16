@@ -1,0 +1,11 @@
+.build/
+*.app/
+__pycache__/
+.DS_Store
+*.json
+!example.json
+*.log
+.env*
+*.pem
+*.key
+.independent-review/
