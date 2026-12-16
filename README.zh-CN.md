@@ -2,6 +2,14 @@
 
 在 Mac 菜单栏、桌面浮窗和详情窗口查看多台集群上的作业。优先显示有剩余时间预测的作业。默认每 10 分钟刷新一次，也可手动刷新。应用退出或电脑休眠期间不采集。
 
+## Windows 预览版
+
+支持 Windows 10/11 x64。可从你有权访问的私有 GitHub Actions Artifacts 下载：安装版运行安装程序并按提示操作；便携版解压后运行 `ClusterETA.exe`。桌面应用不需要在本机安装 Python，也不需要 AI 账户。
+
+首次启动时输入已有 SSH 别名，或输入主机名和用户名，也可选择已有私钥路径。请先通过系统 OpenSSH 核对首次连接的主机指纹。持续监控要求严格的非交互式 SSH 登录；程序不保存密码。远端需要 Python 3.6 以上，且非交互环境的 PATH 中有调度器命令。没有服务器时也可以使用离线演示。
+
+预览版包含系统托盘、桌面浮窗、开机启动、通知和深色模式。已有设置和历史仍保存在下述数据目录。卸载时先退出应用，再从 Windows 设置卸载；便携版先关闭开机启动，再删除解压目录。只有不再需要设置和历史时才删除独立的数据目录。
+
 ## 第一次使用
 
 1. 输入能通过 SSH 非交互登录的服务器地址，例如 `user@login.example.edu`，也可以选择已有的 SSH 别名。
@@ -64,7 +72,7 @@ open '.build/ClusterETA.app'
 
 ## 命令行和 AI 工具
 
-无需账户或 AI 工具。执行 `python3 -B hpcmon.py demo` 可使用模拟数据试用。Mac 构建后执行 `open -n ".build/ClusterETA.app" --args --demo` 可单独打开离线演示。Windows 可尝试用 `py -3` 运行命令行，尚未发布 Windows 图形版。
+无需账户或 AI 工具。执行 `python3 -B hpcmon.py demo` 可使用模拟数据试用。Mac 构建后执行 `open -n ".build/ClusterETA.app" --args --demo` 可单独打开离线演示。Windows 命令行可使用 `py -3`。
 
 首次配置可用 `python3 -B hpcmon.py init --name Lab --target lab-login --scheduler slurm`，替换为真实 SSH 别名与调度器。已有配置不会被覆盖。`check` 检查配置，`refresh` 连接集群采集一次，`list` 和 `status 12345 --host Lab` 只读取快照。命令行文本视图将超过 30 分钟的快照标为过期，JSON 保留原始时间。
 

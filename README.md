@@ -4,7 +4,15 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.4 development preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. The Windows client path is experimental. No Windows installer is included.
+**0.4 development preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. A Windows 10/11 x64 desktop preview is also available through private GitHub Actions Artifacts.
+
+## Windows preview
+
+Download the installer or portable package from the private GitHub Actions Artifacts available to you. For the installer, run it and follow the prompts. For the portable package, unzip it and run `ClusterETA.exe`. The desktop app needs no local Python or AI account.
+
+On first launch, enter an existing SSH alias or a hostname and username; optionally select an existing private key. Verify the first host fingerprint with system OpenSSH. Monitoring requires a working, strict non-interactive SSH login; passwords are not stored. The remote host needs Python 3.6+ and scheduler commands on its non-interactive PATH. You can also try the offline demo without a host.
+
+The preview includes a system tray, floating panel, launch at login, notifications and dark mode. Existing settings and history remain in the data directory described below. To uninstall, quit the app and uninstall it through Windows settings, or disable launch at login before deleting the unzipped portable folder. Remove the separate data directory only if you no longer need its settings and history.
 
 ## First launch on Mac
 

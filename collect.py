@@ -24,11 +24,14 @@ class CollectionBusyError(BlockingIOError):
     """Another process holds the collector lock."""
 
 
+class SSHClientMissingError(RuntimeError):
+    """The system OpenSSH client is not installed."""
+
+
 def ssh_executable():
     if os.name == "nt":
         system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
         directories = [system / directory / "OpenSSH" for directory in ("System32", "Sysnative")]
-        directories.extend(Path(entry.strip('"')) for entry in os.get_exec_path())
         for directory in directories:
             executable = directory / "ssh.exe"
             if directory.is_absolute() and executable.is_file():
@@ -39,25 +42,38 @@ def ssh_executable():
         executable = shutil.which("ssh")
         if executable:
             return executable
-    raise RuntimeError("SSH client missing")
+    raise SSHClientMissingError("SSH client missing")
+
+
+def ssh_command(target, identity=None, *, interactive=False):
+    if not valid_target(target) or target.count("@") > 1 or target.endswith("@"):
+        raise ValueError("invalid target")
+    batch, strict = ("no", "ask") if interactive else ("yes", "yes")
+    cmd = [ssh_executable(), "-T", f"-oBatchMode={batch}", "-oConnectTimeout=12",
+           f"-oStrictHostKeyChecking={strict}", "-oClearAllForwardings=yes",
+           "-oForwardAgent=no", "-oPermitLocalCommand=no"]
+    if interactive or os.name == "nt":
+        cmd += ["-x", "-S", "none", "-oVerifyHostKeyDNS=no", "-oUpdateHostKeys=no"]
+    if interactive:
+        cmd += ["-oRemoteCommand=none"]
+    if identity:
+        cmd += ["-i", os.path.expanduser(identity)]
+    return cmd + [target]
+
+
+def ssh_background_options():
+    return {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
 
 
 def remote(host):
-    target = host.get("target")
-    if not valid_target(target):
-        raise ValueError("invalid target")
-    cmd = [ssh_executable(), "-T", "-oBatchMode=yes", "-oConnectTimeout=12",
-           "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no"]
-    if host.get("identity"):
-        cmd += ["-i", os.path.expanduser(host["identity"])]
+    cmd = ssh_command(host.get("target"), host.get("identity"))
     remote_keys = ("scheduler", "wrf", "campaigns", "cycles", "plugins", "logRule")
     cfg = {key: host[key] for key in remote_keys if key in host}
     script = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in ("probe.py", "sources.py"))
     script += "\ncfg=json.loads(%r)\n" % json.dumps(cfg, allow_nan=False)
     script += "print('HPC_RESULT='+json.dumps(apply_plugins(probe(cfg), cfg), allow_nan=False))\n"
-    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
-    proc = subprocess.run(cmd + [target, "python3 -B -"], input=script.encode("utf-8"),
-                          capture_output=True, timeout=55, **options)
+    proc = subprocess.run(cmd + ["python3 -B -"], input=script.encode("utf-8"),
+                          capture_output=True, timeout=55, **ssh_background_options())
     if proc.returncode:
         raise RuntimeError("SSH" if proc.returncode == 255 else "probe")
     lines = [x[11:] for x in proc.stdout.splitlines() if x.startswith(b"HPC_RESULT=")]

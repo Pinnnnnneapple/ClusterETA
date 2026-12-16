@@ -8,7 +8,8 @@ import subprocess
 import sys
 import tempfile
 
-from collect import CollectionBusyError, collection_lock, ssh_executable
+from collect import (CollectionBusyError, SSHClientMissingError, collection_lock,
+                     ssh_background_options, ssh_command)
 from settings import SCHEDULERS, ConfigError, data_dir, load_config, valid_target, validate_log_rule
 
 FIELDS = ("pattern", "file", "marker")
@@ -31,6 +32,34 @@ def aliases():
     return sorted(names)[:200]
 
 
+def usable_target(target):
+    return (valid_target(target) and len(target) <= 255 and target.count("@") <= 1
+            and not target.endswith("@"))
+
+
+def identity_path(value):
+    if not value:
+        return None
+    if not value.isprintable() or "%" in value or "${" in value:
+        raise ValueError("invalid identity path")
+    try:
+        path = Path(value).expanduser()
+        if (path.is_absolute() and not (os.name == "nt" and path.drive.startswith("\\\\"))
+                and path.is_file()):
+            return str(path)
+    except (OSError, RuntimeError):
+        pass
+    raise ValueError("invalid identity path")
+
+
+def launch_fingerprint_terminal(target, identity=None):
+    flags = getattr(subprocess, "CREATE_NEW_CONSOLE", None)
+    if flags is None:
+        raise OSError("Windows console unavailable")
+    cmd = ssh_command(target, identity, interactive=True)
+    return subprocess.Popen(cmd + ["exit"], creationflags=flags, shell=False)
+
+
 def check_host(host):
     # Only send scheduler choice. Never include project rules or return the queue.
     script = Path(__file__).with_name("probe.py").read_text(encoding="utf-8")
@@ -46,13 +75,11 @@ except Exception:
 print("CLUSTERETA_CHECK=" + outcome)
 """ % host["scheduler"]
     try:
-        cmd = [ssh_executable(), "-T", "-oBatchMode=yes", "-oConnectTimeout=12",
-               "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes",
-               "-oForwardAgent=no", "-oPermitLocalCommand=no"]
-        if host.get("identity"):
-            cmd += ["-i", host["identity"]]
-        proc = subprocess.run(cmd + [host["target"], "python3 -B -"],
-                              input=script.encode(), capture_output=True, timeout=45)
+        cmd = ssh_command(host["target"], host.get("identity"))
+        proc = subprocess.run(cmd + ["python3 -B -"], input=script.encode(),
+                              capture_output=True, timeout=45, **ssh_background_options())
+    except SSHClientMissingError:
+        return "missingSSH" if os.name == "nt" else "ssh"
     except (OSError, RuntimeError, subprocess.TimeoutExpired):
         return "ssh"
     if proc.returncode:
@@ -122,13 +149,18 @@ def handle(req):
         target = req.get("target","").strip()
         scheduler = req.get("scheduler","auto") or "auto"
         name = req.get("name","").strip() or target.split("@")[-1]
-        if (not valid_target(target) or len(target)>255 or target.count("@")>1
-                or target.endswith("@") or not name.isprintable() or len(name)>128
+        if (not usable_target(target) or not name.isprintable() or len(name)>128
                 or scheduler not in SCHEDULERS | {"auto"}):
             return dict(status="invalid")
         if name in hosts or any(h["target"] == target for h in hosts.values()):
             return dict(status="exists")
         record = host = dict(name=name,target=target,scheduler=scheduler)
+        try:
+            identity = identity_path(req.get("identity", ""))
+        except ValueError:
+            return dict(status="identity")
+        if identity is not None:
+            host["identity"] = identity
         raw["hosts"].append(record)
     rule = {k:req.get(k,"").strip() for k in FIELDS}
     if rule["file"] or rule["marker"] or rule["pattern"]:
@@ -149,12 +181,19 @@ def handle(req):
     return dict(status=status,scheduler=selected)
 
 
+def request(req):
+    try:
+        return handle(req)
+    except (FileExistsError, CollectionBusyError):
+        return dict(status="busy")
+    except Exception:
+        return dict(status="config")
+
+
 def main():
     try:
-        result = handle(json.loads(sys.stdin.buffer.read(65536)))
-    except (FileExistsError, CollectionBusyError):
-        result = dict(status="busy")
-    except Exception:
+        result = request(json.loads(sys.stdin.buffer.read(65536)))
+    except (ValueError, RecursionError):
         result = dict(status="config")
     print(json.dumps(result))
 

@@ -1,0 +1,14 @@
+ClusterETA includes the CPython 3.12 runtime and the PyInstaller bootloader.
+Their license terms, including the PyInstaller bootloader exception, are in
+CPython-LICENSE.txt and PyInstaller-LICENSE.txt in this directory.
+
+ClusterETA dynamically loads PySide6 Essentials, Shiboken6 and Qt 6.8.3 under
+LGPL version 3. These libraries are copyright The Qt Company Ltd. and other
+contributors. See lgpl-3.0.txt and gpl-3.0.txt for the license texts. The
+libraries are separate files in _internal and can be replaced with compatible
+modified versions. Debugging modifications to these libraries is permitted
+under the LGPL.
+
+Qt for Python source: https://code.qt.io/cgit/pyside/pyside-setup.git/tag/?h=v6.8.3
+Qt source: https://download.qt.io/archive/qt/6.8/6.8.3/single/
+Qt third-party attributions: https://doc.qt.io/qt-6.8/licenses-used-in-qt.html

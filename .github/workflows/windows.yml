@@ -1,0 +1,58 @@
+name: Windows private builds
+
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+env:
+  QT_QPA_PLATFORM: offscreen
+
+jobs:
+  linux-tests:
+    if: ${{ github.event.repository.private && github.event.repository.visibility == 'private' }}
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install PySide6-Essentials==6.8.3
+      - run: python -B -m unittest discover
+
+  windows-build:
+    if: ${{ github.event.repository.private && github.event.repository.visibility == 'private' }}
+    runs-on: windows-2022
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r packaging/windows/requirements.txt
+      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict
+      - shell: pwsh
+        run: ./packaging/windows/build.ps1
+      - shell: pwsh
+        run: ./packaging/windows/smoke.ps1
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: ClusterETA-windows-x64
+          path: |
+            .build/windows/artifacts/ClusterETA-windows-x64-portable.zip
+            .build/windows/artifacts/ClusterETA-windows-x64-setup.exe
+            .build/windows/artifacts/SHA256SUMS.txt
+          if-no-files-found: error
+          include-hidden-files: true
+          retention-days: 14
+          compression-level: 0

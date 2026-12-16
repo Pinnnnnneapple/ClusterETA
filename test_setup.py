@@ -17,6 +17,9 @@ class OnboardingTests(unittest.TestCase):
         env = patch.dict(os.environ, {"HPC_DATA":str(self.config.parent)})
         env.start()
         self.addCleanup(env.stop)
+        ssh = patch("collect.ssh_executable", return_value="ssh")
+        ssh.start()
+        self.addCleanup(ssh.stop)
         self.req = dict(action="save",target="student@lab",scheduler="auto")
         self.ok = subprocess.CompletedProcess([],0,b"Modules loaded\nCLUSTERETA_CHECK=slurm\n",b"")
 
