@@ -1,0 +1,141 @@
+"""Private local configuration shared by the collector and desktop clients."""
+
+import json
+import os
+import re
+from pathlib import Path
+
+
+SCHEDULERS = frozenset({"lsf", "pbs", "slurm"})
+PLUGINS = frozenset({"wrf", "progress", "campaigns", "cycles"})
+
+
+class ConfigError(ValueError):
+    """Configuration error whose message is safe to show without exposing values."""
+
+
+def data_dir() -> Path:
+    override = os.environ.get("HPC_DATA")
+    if override is not None:
+        if not override.strip() or "\0" in override:
+            raise ConfigError("HPC_DATA must point to a private directory")
+        try:
+            return Path(override).expanduser()
+        except (ValueError, RuntimeError):
+            raise ConfigError("HPC_DATA could not be expanded") from None
+    return Path.home() / "Projects" / "HPCMonitorData"
+
+
+def valid_target(value):
+    return isinstance(value, str) and re.fullmatch(r"[\w.][\w.@-]*", value, re.ASCII) is not None
+
+
+def _records(value, field):
+    if not isinstance(value, list):
+        raise ConfigError(f"{field} must be a list")
+    for index, record in enumerate(value):
+        where = f"{field}[{index}]"
+        if not isinstance(record, dict):
+            raise ConfigError(f"{where} must be an object")
+        yield record, where
+
+
+def _text(record, key, where):
+    value = record.get(key)
+    if not isinstance(value, str) or not value.strip() or "\0" in value:
+        raise ConfigError(f"{where}.{key} must be nonempty text")
+    return value
+
+
+def _string_map(value, where):
+    if not isinstance(value, dict) or not all(isinstance(v, str) for v in value.values()):
+        raise ConfigError(f"{where} must map names to strings")
+
+
+def _local_path(value, directory, where):
+    try:
+        path = directory / Path(value).expanduser()
+    except (ValueError, RuntimeError):
+        raise ConfigError(f"{where} must be a usable local path") from None
+    if not path.is_absolute():
+        raise ConfigError(f"{where} must be absolute or relative to config.json")
+    return str(path)
+
+
+def _validate_remote_sources(host, where):
+    _string_map(host.get("wrf", {}), f"{where}.wrf")
+    for campaign, field in _records(host.get("campaigns", []), f"{where}.campaigns"):
+        for key in ("name", "path"):
+            _text(campaign, key, field)
+        for key in ("size", "generations"):
+            value = campaign.get(key)
+            if type(value) is not int or value < 1:
+                raise ConfigError(f"{field}.{key} must be a positive integer")
+        run = campaign.get("run")
+        if not (isinstance(run, str) or type(run) is int):
+            raise ConfigError(f"{field}.run must be text or an integer")
+        if "paused" in campaign and not isinstance(campaign["paused"], bool):
+            raise ConfigError(f"{field}.paused must be a boolean")
+    cycles = host.get("cycles", {})
+    if not isinstance(cycles, dict):
+        raise ConfigError(f"{where}.cycles must map job IDs to objects")
+    for index, cycle in enumerate(cycles.values(), 1):
+        field = f"{where}.cycles entry {index}"
+        if not isinstance(cycle, dict):
+            raise ConfigError(f"{field} must be an object")
+        for key in ("name", "group", "folder"):
+            _text(cycle, key, field)
+        stamps = cycle.get("stamps")
+        if (not isinstance(stamps, list) or not 1 <= len(stamps) <= 500
+                or any(not isinstance(s, str) or s in ("", ".", "..") or "/" in s or "\0" in s
+                       for s in stamps)
+                or len(set(stamps)) != len(stamps)):
+            raise ConfigError(f"{field}.stamps must contain 1–500 unique directory names")
+
+
+def load_config(path: Path) -> dict:
+    """Validate config.json and resolve only paths consumed on this computer."""
+    try:
+        config = json.loads(path.read_text(encoding="utf-8-sig"))
+    except OSError:
+        raise ConfigError("config.json could not be read") from None
+    except (ValueError, RecursionError):
+        raise ConfigError("config.json must contain valid UTF-8 JSON") from None
+    if not isinstance(config, dict):
+        raise ConfigError("config.json must contain an object")
+
+    directory = path.absolute().parent
+    hosts = config.get("hosts")
+    if not isinstance(hosts, list) or not hosts:
+        raise ConfigError("hosts must be a nonempty list")
+    names = set()
+    for host, where in _records(hosts, "hosts"):
+        name = _text(host, "name", where)
+        if name in names:
+            raise ConfigError(f"{where}.name must be unique")
+        names.add(name)
+        if not valid_target(host.get("target")):
+            raise ConfigError(f"{where}.target must be an SSH alias or user@host")
+        if _text(host, "scheduler", where) not in SCHEDULERS:
+            raise ConfigError(f"{where}.scheduler must be lsf, pbs, or slurm")
+        if host.get("identity") not in (None, ""):
+            identity = _text(host, "identity", where)
+            host["identity"] = _local_path(identity, directory, f"{where}.identity")
+        if "plugins" in host:
+            plugins = host["plugins"]
+            if (not isinstance(plugins, list)
+                    or any(not isinstance(p, str) or p not in PLUGINS for p in plugins)
+                    or len(set(plugins)) != len(plugins)):
+                raise ConfigError(f"{where}.plugins must list unique names from "
+                                  "wrf, progress, campaigns, and cycles")
+        for key in ("workloads", "retryUnits"):
+            _string_map(host.get(key, {}), f"{where}.{key}")
+        for rule, field in _records(host.get("projects", []), f"{where}.projects"):
+            _text(rule, "prefix", field)
+            _text(rule, "project", field)
+            _string_map(rule.get("purposes", {}), f"{field}.purposes")
+        _validate_remote_sources(host, where)
+    for summary, where in _records(config.get("summaries", []), "summaries"):
+        _text(summary, "name", where)
+        summary["file"] = _local_path(_text(summary, "file", where), directory, f"{where}.file")
+    return config

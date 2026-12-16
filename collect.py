@@ -1,37 +1,62 @@
 """One read-only remote call per configured scheduler; local state stays private."""
 import concurrent.futures
-import datetime
 import copy
-import fcntl
+import datetime
+import errno
 import json
 import os
-import re
+import shutil
+import statistics
 import subprocess
 import tempfile
-import statistics
 import time
+from contextlib import contextmanager
 from pathlib import Path
-from predict import enrich
+
 from identity import identify, label as label_job
+from predict import enrich
+from settings import ConfigError, data_dir, load_config, valid_target
 
 ROOT = Path(__file__).resolve().parent
-DATA = Path(os.environ.get("HPC_DATA", Path.home() / "Projects/HPCMonitorData"))
+
+
+class CollectionBusyError(BlockingIOError):
+    """Another process holds the collector lock."""
+
+
+def ssh_executable():
+    if os.name == "nt":
+        system = Path(os.environ.get("SystemRoot", r"C:\Windows"))
+        directories = [system / directory / "OpenSSH" for directory in ("System32", "Sysnative")]
+        directories.extend(Path(entry.strip('"')) for entry in os.get_exec_path())
+        for directory in directories:
+            executable = directory / "ssh.exe"
+            if directory.is_absolute() and executable.is_file():
+                return str(executable)
+    else:
+        if Path("/usr/bin/ssh").is_file():
+            return "/usr/bin/ssh"
+        executable = shutil.which("ssh")
+        if executable:
+            return executable
+    raise RuntimeError("SSH client missing")
 
 
 def remote(host):
-    target = host["target"]
-    if not re.fullmatch(r"[\w.][\w.@-]*", target, flags=re.ASCII):
+    target = host.get("target")
+    if not valid_target(target):
         raise ValueError("invalid target")
-    cmd = ["/usr/bin/ssh", "-T", "-oBatchMode=yes", "-oConnectTimeout=12",
+    cmd = [ssh_executable(), "-T", "-oBatchMode=yes", "-oConnectTimeout=12",
            "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no"]
     if host.get("identity"):
         cmd += ["-i", os.path.expanduser(host["identity"])]
-    cfg = {k: host[k] for k in ("scheduler", "wrf", "campaigns", "cycles") if k in host}
-    script = "\n".join((ROOT / f).read_text() for f in ("probe.py", "sources.py"))
+    cfg = {k: host[k] for k in ("scheduler", "wrf", "campaigns", "cycles", "plugins") if k in host}
+    script = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in ("probe.py", "sources.py"))
     script += "\ncfg=json.loads(%r)\n" % json.dumps(cfg, allow_nan=False)
-    script += "print('HPC_RESULT='+json.dumps(cycles(supplement(probe(cfg),cfg),cfg), allow_nan=False))\n"
-    proc = subprocess.run(cmd + [target, "python3 -B -"], input=script.encode(),
-                          capture_output=True, timeout=55)
+    script += "print('HPC_RESULT='+json.dumps(apply_plugins(probe(cfg), cfg), allow_nan=False))\n"
+    options = {"creationflags": subprocess.CREATE_NO_WINDOW} if os.name == "nt" else {}
+    proc = subprocess.run(cmd + [target, "python3 -B -"], input=script.encode("utf-8"),
+                          capture_output=True, timeout=55, **options)
     if proc.returncode:
         raise RuntimeError("SSH" if proc.returncode == 255 else "probe")
     lines = [x[11:] for x in proc.stdout.splitlines() if x.startswith(b"HPC_RESULT=")]
@@ -41,14 +66,44 @@ def remote(host):
 
 
 def save(path, obj):
-    with tempfile.NamedTemporaryFile(dir=path.parent, mode="w", delete=False) as fp:
-        json.dump(obj, fp, allow_nan=False)
-    os.replace(fp.name, path)
+    temp = tempfile.NamedTemporaryFile(dir=path.parent, mode="w", encoding="utf-8", delete=False)
+    try:
+        with temp:
+            json.dump(obj, temp, allow_nan=False)
+        os.replace(temp.name, path)
+    except BaseException:
+        Path(temp.name).unlink(missing_ok=True)
+        raise
+
+
+@contextmanager
+def collection_lock(path):
+    """Hold a nonblocking operating-system lock for one collection."""
+    fd = os.open(path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        try:
+            if os.name == "nt":
+                import msvcrt
+                msvcrt.locking(fd, msvcrt.LK_NBLCK, 1)
+            else:
+                import fcntl
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except OSError as exc:
+            if exc.errno in (errno.EACCES, errno.EAGAIN, errno.EDEADLK):
+                raise CollectionBusyError("another collector is running") from None
+            raise
+        try:
+            yield
+        finally:
+            if os.name == "nt":
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+    finally:
+        os.close(fd)
 
 
 def local_rows(source):
     """Import an existing project summary, never invoke its collector."""
-    payload = json.loads(Path(source["file"]).expanduser().read_text())
+    payload = json.loads(Path(source["file"]).expanduser().read_text(encoding="utf-8-sig"))
     stamp = datetime.datetime.strptime(payload["checked_bjt"], "%Y-%m-%d %H:%M:%S BJT")
     ts = stamp.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
     for name, data in payload.items():
@@ -131,7 +186,8 @@ def snapshot(config, db, fetch=remote):
                 jobs.extend(rows)
             except Exception as exc:
                 reason = ("连接超时" if isinstance(exc, subprocess.TimeoutExpired) else
-                          "SSH 连接失败" if str(exc) == "SSH" else "采集失败")
+                          "SSH 连接失败" if str(exc) == "SSH" else
+                          "找不到 SSH 客户端" if str(exc) == "SSH client missing" else "采集失败")
                 errors.append(label + " · " + reason)
                 for row in cache.get("rows", []):
                     old = time.strftime("%m-%d %H:%M", time.localtime(cache["stamp"]))
@@ -152,21 +208,22 @@ def snapshot(config, db, fetch=remote):
 
 
 def main():
-    os.umask(0o077)
-    DATA.mkdir(mode=0o700, parents=True, exist_ok=True)
-    with (DATA / "lock").open("a") as lock:
-        fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
-        config = json.loads((DATA / "config.json").read_text())
-        file = DATA / "history-v1.json"
-        db = json.loads(file.read_text()) if file.exists() else {}
+    data = data_dir()
+    data.mkdir(mode=0o700, parents=True, exist_ok=True)
+    with collection_lock(data / "lock"):
+        config = load_config(data / "config.json")
+        file = data / "history-v1.json"
+        db = json.loads(file.read_text(encoding="utf-8")) if file.exists() else {}
         result = snapshot(config, db)
         save(file, db)
-        save(DATA / "snapshot.json", result)
+        save(data / "snapshot.json", result)
         return result
 
 
 if __name__ == "__main__":
     try:
         print(json.dumps(main(), allow_nan=False))
+    except (CollectionBusyError, ConfigError) as exc:
+        raise SystemExit("Collector unavailable: " + str(exc)) from None
     except Exception as exc:
         raise SystemExit("Collector unavailable: " + type(exc).__name__)

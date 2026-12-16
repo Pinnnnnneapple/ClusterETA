@@ -571,20 +571,28 @@ def _wrf(cwd, fresh_after):
         os.close(directory)
 
 
+# Resolve built-ins at call time to support isolated fixtures and site overrides in code.
+SCHEDULERS = {
+    "lsf": lambda username: _lsf(),
+    "pbs": lambda username: _pbs(username),
+    "slurm": lambda username: _slurm(username),
+}
+
+
 def probe(config):
     """Return scheduler jobs, with WRF progress when verified against the start."""
     scheduler = config.get("scheduler")
     username = getpass.getuser()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
         raise ProbeError("invalid scheduler account name")
-    if scheduler == "lsf":
-        jobs = _lsf()
-    elif scheduler == "pbs":
-        jobs = _pbs(username)
-    elif scheduler == "slurm":
-        jobs = _slurm(username)
-    else:
+    adapter = SCHEDULERS.get(scheduler)
+    if adapter is None:
         raise ProbeError("unsupported scheduler")
+    jobs = adapter(username)
+    if "plugins" in config and "wrf" not in config["plugins"]:
+        for job in jobs:
+            job.pop("_fresh_after", None)
+        return jobs
 
     overrides = config.get("wrf", {})
     running_paths = {}

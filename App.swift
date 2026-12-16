@@ -114,6 +114,7 @@ enum CollectorError: LocalizedError {
     case failed(Int32)
     case invalidSnapshot
     case fixtureUnreadable
+    case demoUnreadable
 
     var errorDescription: String? {
         switch self {
@@ -121,11 +122,21 @@ enum CollectorError: LocalizedError {
         case let .failed(code): "采集程序退出（代码 \(code)）。"
         case .invalidSnapshot: "采集结果无法读取。"
         case .fixtureUnreadable: "无法读取离线测试数据。"
+        case .demoUnreadable: "无法读取应用包里的演示数据。"
         }
     }
 }
 
 enum Collector {
+    static func readDemo() throws -> Snapshot {
+        guard let url = Bundle.main.url(forResource: "demo", withExtension: "json"),
+              let data = try? Data(contentsOf: url),
+              let sample = try? JSONDecoder().decode(Snapshot.self, from: data) else {
+            throw CollectorError.demoUnreadable
+        }
+        return Snapshot(updated: Date().timeIntervalSince1970, jobs: sample.jobs, errors: sample.errors)
+    }
+
     static func read() async throws -> Snapshot {
         let fixture = ProcessInfo.processInfo.environment["HPC_FIXTURE"]
         let script = Bundle.main.url(forResource: "collect", withExtension: "py")
@@ -173,7 +184,20 @@ final class Monitor: ObservableObject {
     private var observedStates: [[String]: JobState] = [:]
     private var alertedTimeouts: Set<[String]> = []
     private let fixture = ProcessInfo.processInfo.environment["HPC_FIXTURE"] != nil
+    let isDemo: Bool
     var didChange: (() -> Void)?
+
+    init(isDemo: Bool) {
+        self.isDemo = isDemo
+    }
+
+    var offersDemo: Bool {
+        guard !isDemo, !fixture else { return false }
+        let files = FileManager.default
+        let data = ProcessInfo.processInfo.environment["HPC_DATA"].map { URL(fileURLWithPath: $0, isDirectory: true) }
+            ?? files.homeDirectoryForCurrentUser.appendingPathComponent("Projects/HPCMonitorData", isDirectory: true)
+        return !files.fileExists(atPath: data.appendingPathComponent("config.json").path)
+    }
 
     var errors: [String] { (refreshError.map { [$0] } ?? []) + (snapshot?.errors ?? []) }
     var updateDate: Date? { snapshot.map { Date(timeIntervalSince1970: $0.updated) } }
@@ -212,13 +236,18 @@ final class Monitor: ObservableObject {
                 didChange?()
             }
             do {
+                if isDemo {
+                    snapshot = try Collector.readDemo()
+                    refreshError = nil
+                    return
+                }
                 let result = try await Collector.read()
                 refreshError = nil
                 snapshot = result
                 observeTransitions(result.jobs)
             } catch {
                 refreshError = error.localizedDescription
-                if let previous = snapshot {
+                if !isDemo, let previous = snapshot {
                     let rows = previous.jobs.map { job in
                         Job(host: job.host, id: job.id, name: job.name, state: "stale",
                             progress: job.progress, eta: nil, elapsed: job.elapsed,
@@ -336,15 +365,14 @@ struct UpdateLabel: View {
         HStack(spacing: 5) {
             if monitor.collecting {
                 ProgressView().controlSize(.mini)
-                Text("正在采集…")
+                Text(monitor.isDemo ? "正在加载演示数据…" : "正在采集…")
             } else if let date = monitor.updateDate {
                 Image(systemName: "clock")
                     .accessibilityHidden(true)
-                if includesDate {
-                    Text("采集于 \(date.formatted(date: .abbreviated, time: .shortened))")
-                } else {
-                    Text("采集于 \(date.formatted(date: .omitted, time: .shortened))")
-                }
+                let time = date.formatted(date: includesDate ? .abbreviated : .omitted, time: .shortened)
+                Text(monitor.isDemo ? "演示加载于 \(time)" : "采集于 \(time)")
+            } else if monitor.isDemo {
+                Text(monitor.errors.isEmpty ? "等待加载演示数据" : "演示数据加载失败")
             } else {
                 Text(monitor.errors.isEmpty ? "等待首次采集" : "采集失败")
             }
@@ -352,6 +380,18 @@ struct UpdateLabel: View {
         .font(.caption)
         .foregroundStyle(.secondary)
         .lineLimit(1)
+    }
+}
+
+struct DemoBanner: View {
+    var body: some View {
+        Label("演示模式 · 模拟数据", systemImage: "play.rectangle")
+            .font(.caption.weight(.semibold))
+            .foregroundStyle(.primary)
+            .padding(.horizontal, 8)
+            .padding(.vertical, 5)
+            .frame(maxWidth: .infinity, alignment: .leading)
+            .background(.orange.opacity(0.18), in: RoundedRectangle(cornerRadius: 6))
     }
 }
 
@@ -509,6 +549,7 @@ enum Filter: String, CaseIterable, Identifiable {
 struct Dashboard: View {
     @ObservedObject var monitor: Monitor
     let toggleDesktop: () -> Void
+    let openDemo: () -> Void
     @State private var query = ""
     @State private var filter: Filter = .all
 
@@ -543,6 +584,11 @@ struct Dashboard: View {
                     }
                     .keyboardShortcut("r", modifiers: .command)
                     .disabled(monitor.collecting)
+                }
+                if monitor.isDemo {
+                    DemoBanner()
+                } else if monitor.offersDemo {
+                    Button("查看演示", action: openDemo)
                 }
                 HStack(spacing: 8) {
                     MetricCard(value: monitor.count { $0 == .running }, label: "运行中", symbol: "bolt", color: Palette.teal)
@@ -626,6 +672,7 @@ struct Dashboard: View {
 
     private var emptyMessage: String {
         if !query.isEmpty || filter != .all { return "没有符合条件的任务" }
+        if monitor.isDemo { return monitor.collecting ? "正在加载演示数据…" : "暂无演示任务" }
         if monitor.collecting { return "正在采集任务状态…" }
         if monitor.snapshot == nil, !monitor.errors.isEmpty { return "暂无成功采集的任务记录" }
         return "暂无任务"
@@ -672,6 +719,7 @@ struct MenuView: View {
     @ObservedObject var monitor: Monitor
     let openDashboard: () -> Void
     let toggleDesktop: () -> Void
+    let openDemo: () -> Void
     let quit: () -> Void
 
     var body: some View {
@@ -690,6 +738,11 @@ struct MenuView: View {
                 .help("立即刷新")
                 .accessibilityLabel("立即刷新")
                 .disabled(monitor.collecting)
+            }
+            if monitor.isDemo {
+                DemoBanner()
+            } else if monitor.offersDemo {
+                Button("查看演示", action: openDemo)
             }
             HStack(spacing: 10) {
                 countLabel("运行", monitor.count { $0 == .running }, Palette.teal)
@@ -738,6 +791,9 @@ struct DesktopView: View {
     let openDashboard: () -> Void
     let hide: () -> Void
 
+    static let width: CGFloat = 310
+    static func height(isDemo: Bool) -> CGFloat { isDemo ? 237 : 204 }
+
     private var featuredJobs: [Job] {
         Array(monitor.compactJobs.filter { $0.status != .completed }.prefix(3))
     }
@@ -760,6 +816,9 @@ struct DesktopView: View {
                 .accessibilityLabel("隐藏浮窗")
             }
             .buttonStyle(.borderless)
+            if monitor.isDemo {
+                DemoBanner()
+            }
             HStack(alignment: .firstTextBaseline, spacing: 6) {
                 Text(monitor.count { $0 == .running }.formatted())
                     .font(.system(size: 26, weight: .semibold, design: .rounded))
@@ -777,7 +836,9 @@ struct DesktopView: View {
                     CompactJob(asOf: monitor.updateDate ?? Date(), job: job)
                 }
                 if featuredJobs.isEmpty {
-                    Text(monitor.collecting ? "正在采集…" : "暂无进行中的任务")
+                    Text(monitor.collecting
+                         ? (monitor.isDemo ? "正在加载演示数据…" : "正在采集…")
+                         : "暂无进行中的任务")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -797,7 +858,7 @@ struct DesktopView: View {
             }
         }
         .padding(12)
-        .frame(width: 310, height: 204, alignment: .topLeading)
+        .frame(width: Self.width, height: Self.height(isDemo: monitor.isDemo), alignment: .topLeading)
         .background {
             RoundedRectangle(cornerRadius: 14).fill(Palette.canvas)
         }
@@ -815,7 +876,7 @@ final class DesktopHostingView: NSHostingView<DesktopView> {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    private let monitor = Monitor()
+    private let monitor = Monitor(isDemo: ProcessInfo.processInfo.arguments.contains("--demo"))
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var dashboard: NSWindow?
@@ -826,8 +887,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private let launchKey = "HPCDidOpenDashboard"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        defaults.register(defaults: [desktopKey: true])
+        monitor.didChange = { [weak self] in self?.updateMenuIcon() }
         setupMenu()
+        if monitor.isDemo {
+            setDesktopVisible(true)
+            monitor.refresh()
+            openDashboard()
+            return
+        }
+        defaults.register(defaults: [desktopKey: true])
         setDesktopVisible(defaults.bool(forKey: desktopKey))
         if !defaults.bool(forKey: launchKey) {
             openDashboard()
@@ -838,7 +906,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             center.delegate = self
             center.requestAuthorization(options: [.alert]) { _, _ in }
         }
-        monitor.didChange = { [weak self] in self?.updateMenuIcon() }
         monitor.refresh()
         let timer = Timer(timeInterval: 600, repeats: true) { [weak monitor] _ in
             Task { @MainActor in monitor?.refresh() }
@@ -888,6 +955,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             monitor: monitor,
             openDashboard: { [weak self] in self?.openDashboard() },
             toggleDesktop: { [weak self] in self?.toggleDesktop() },
+            openDemo: { [weak self] in self?.openDemo() },
             quit: { NSApp.terminate(nil) }
         ))
         updateMenuIcon()
@@ -899,11 +967,15 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let active = monitor.count { $0 == .running }
         let hasIssue = alerts > 0 || !monitor.errors.isEmpty
         let symbol = hasIssue ? "exclamationmark.circle" : "waveform.path.ecg"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: "集群任务")
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: monitor.isDemo ? "集群任务演示" : "集群任务")
         image?.isTemplate = true
         button.image = image
-        button.title = active > 0 ? " \(active)" : ""
-        button.toolTip = hasIssue ? "集群任务 · 需要关注" : "集群任务 · \(active) 项运行中"
+        button.title = monitor.isDemo ? " 演示" : (active > 0 ? " \(active)" : "")
+        if monitor.isDemo {
+            button.toolTip = "集群任务演示 · 模拟数据"
+        } else {
+            button.toolTip = hasIssue ? "集群任务 · 需要关注" : "集群任务 · \(active) 项运行中"
+        }
     }
 
     @objc private func toggleMenu() {
@@ -912,6 +984,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             popover.performClose(nil)
         } else {
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+        }
+    }
+
+    private func openDemo() {
+        popover.performClose(nil)
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.createsNewApplicationInstance = true
+        configuration.arguments = ["--demo"]
+        Task { @MainActor in
+            do {
+                _ = try await NSWorkspace.shared.openApplication(at: Bundle.main.bundleURL, configuration: configuration)
+            } catch {
+                NSAlert(error: error).runModal()
+            }
         }
     }
 
@@ -927,16 +1013,18 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 backing: .buffered,
                 defer: false
             )
-            window.title = "HPC Monitor"
+            window.title = monitor.isDemo ? "HPC Monitor · 演示" : "HPC Monitor"
             window.isReleasedWhenClosed = false
             window.contentMinSize = CGSize(width: 570, height: 390)
             window.contentView = NSHostingView(rootView: Dashboard(
                 monitor: monitor,
-                toggleDesktop: { [weak self] in self?.toggleDesktop() }
+                toggleDesktop: { [weak self] in self?.toggleDesktop() },
+                openDemo: { [weak self] in self?.openDemo() }
             ))
             window.center()
-            window.setFrameAutosaveName("HPCDashboard")
-            window.setFrameUsingName("HPCDashboard")
+            let frameName = monitor.isDemo ? "HPCDemoDashboard" : "HPCDashboard"
+            window.setFrameAutosaveName(frameName)
+            window.setFrameUsingName(frameName)
             dashboard = window
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -949,7 +1037,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func setDesktopVisible(_ show: Bool) {
         monitor.desktopVisible = show
-        defaults.set(show, forKey: desktopKey)
+        if !monitor.isDemo {
+            defaults.set(show, forKey: desktopKey)
+        }
         guard show else {
             desktopPanel?.orderOut(nil)
             return
@@ -960,12 +1050,12 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
 
         let panel = NSPanel(
-            contentRect: CGRect(x: 0, y: 0, width: 310, height: 204),
+            contentRect: CGRect(x: 0, y: 0, width: DesktopView.width, height: DesktopView.height(isDemo: monitor.isDemo)),
             styleMask: [.borderless, .nonactivatingPanel],
             backing: .buffered,
             defer: false
         )
-        panel.title = "集群任务浮窗"
+        panel.title = monitor.isDemo ? "集群任务浮窗 · 演示" : "集群任务浮窗"
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -982,8 +1072,9 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let frame = screen.visibleFrame
             panel.setFrameOrigin(CGPoint(x: frame.maxX - panel.frame.width - 18, y: frame.maxY - panel.frame.height - 18))
         }
-        panel.setFrameAutosaveName("HPCDesktopPanelV2")
-        panel.setFrameUsingName("HPCDesktopPanelV2")
+        let frameName = monitor.isDemo ? "HPCDemoDesktopPanel" : "HPCDesktopPanelV2"
+        panel.setFrameAutosaveName(frameName)
+        panel.setFrameUsingName(frameName)
         desktopPanel = panel
         panel.orderFrontRegardless()
     }

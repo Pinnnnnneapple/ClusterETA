@@ -16,7 +16,7 @@ def small(path):
         return json.loads(f.read(1024 * 1024)), st.st_mtime
 
 
-def supplement(rows, config):
+def _progress(rows, config):
     for row in rows:
         key = row["id"]
         if row["state"] not in ("running", "completed") or not re.fullmatch(
@@ -35,6 +35,10 @@ def supplement(rows, config):
                            workload=str(data.get("workload", ""))[:100])
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
             pass
+    return rows
+
+
+def _campaigns(rows, config):
     for item in config.get("campaigns", []):
         # Estimate work units from an ordered generation checkpoint. Never certify results.
         name = item["name"]
@@ -97,3 +101,23 @@ def cycles(rows, config):
         except (OSError, ValueError, KeyError, TypeError):
             row["note"] = "轮次记录待核实"
     return rows
+
+
+# WRF runs in probe() while scheduler freshness metadata is still available.
+READERS = {"progress": _progress, "campaigns": _campaigns, "cycles": cycles}
+PLUGINS = ("wrf",) + tuple(READERS)
+
+
+def apply_plugins(rows, config):
+    enabled = config.get("plugins", PLUGINS)
+    if any(key not in PLUGINS for key in enabled):
+        raise ValueError("Unknown progress reader")
+    for key, reader in READERS.items():
+        if key in enabled:
+            rows = reader(rows, config)
+    return rows
+
+
+def supplement(rows, config):
+    """Legacy entry point used by older probes."""
+    return _campaigns(_progress(rows, config), config)
