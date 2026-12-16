@@ -42,7 +42,9 @@ function Test-Bundle {
 
     $files = @('ClusterETA.exe', '_internal/python312.dll', '_internal/probe.py', '_internal/sources.py',
         'licenses/ClusterETA-MIT.txt', 'licenses/THIRD-PARTY-NOTICES.txt', 'licenses/CPython-LICENSE.txt',
-        'licenses/PyInstaller-LICENSE.txt', 'licenses/lgpl-3.0.txt', 'licenses/gpl-3.0.txt')
+        'licenses/PyInstaller-LICENSE.txt', 'licenses/psutil-LICENSE-0.txt',
+        'licenses/pywin32-LICENSE-0.txt', 'licenses/pywin32-LICENSE-1.txt',
+        'licenses/pywin32-LICENSE-2.txt', 'licenses/pywin32-LICENSE-3.txt', 'licenses/lgpl-3.0.txt', 'licenses/gpl-3.0.txt')
     foreach ($file in $files) {
         if (-not (Test-Path -LiteralPath (Join-Path $Directory $file) -PathType Leaf)) {
             throw "Bundled file not found: $file"

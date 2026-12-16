@@ -24,6 +24,12 @@ def small(path):
 
 def _owned_bytes(value, limit):
     path = Path(value).expanduser()
+    if sys.platform == "win32":
+        try:
+            from win_background import owned_bytes
+        except ImportError:
+            raise ValueError("Windows receipt verification is unavailable") from None
+        return owned_bytes(path, limit)
     if not path.is_absolute() or not hasattr(os, "O_NOFOLLOW"):
         raise ValueError("unsupported receipt path")
     fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -168,11 +174,15 @@ def _background_live(pid, started_by, spec):
             birth, argv = _linux_worker(pid)
         elif sys.platform == "darwin":
             birth, argv = _mac_worker(pid)
+        elif sys.platform == "win32":
+            from win_background import background_live
+
+            return background_live(pid, started_by, spec)
         else:
             return None
     except (FileNotFoundError, ProcessLookupError):
         return False
-    except (OSError, ValueError, IndexError, OverflowError):
+    except (ImportError, OSError, ValueError, IndexError, OverflowError):
         return None
     return 0 < birth <= started_by and _worker_arguments(argv, spec["script"], spec["args"])
 

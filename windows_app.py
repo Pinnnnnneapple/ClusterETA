@@ -555,6 +555,88 @@ def smoke_test(app, directory):
     return result
 
 
+
+def collection_smoke(directory):
+    """Refresh from synthetic local and SSH records without using the network."""
+    from datetime import datetime, timezone
+    from socket import gethostname
+    from subprocess import CompletedProcess
+    from unittest.mock import patch
+
+    directory.mkdir()
+    directory = directory.resolve(strict=True)
+    receipt = directory / "status.json"
+    now = datetime.now(timezone.utc)
+    stamp = now.isoformat()
+    if getattr(sys, "frozen", False):
+        script = Path(sys.executable).name
+    else:
+        script = Path(__file__).name
+    body = json.dumps({
+        "host": gethostname(), "pid": os.getpid(), "started_utc": stamp, "updated_utc": stamp,
+        "status": "running", "phase": "sample", "done": 1, "total": 2,
+    }).encode("utf-8")
+    if sys.platform == "win32":
+        import pywintypes
+        import win32api
+        import win32con
+        import win32file
+        import win32security
+        from win_background import _process_sid
+
+        # An elevated test runner can default to a group owner for new files.
+        owner = win32security.ConvertStringSidToSid(_process_sid(win32api.GetCurrentProcess()))
+        security = pywintypes.SECURITY_ATTRIBUTES()
+        security.SECURITY_DESCRIPTOR.SetSecurityDescriptorOwner(owner, False)
+        handle = win32file.CreateFile(str(receipt), win32con.GENERIC_WRITE, 0, security,
+                                      win32con.CREATE_NEW, win32con.FILE_ATTRIBUTE_NORMAL, None)
+        try:
+            if win32file.WriteFile(handle, body) != (0, len(body)):
+                raise OSError("Could not write collection smoke receipt")
+        finally:
+            handle.Close()
+    else:
+        receipt.write_bytes(body)
+    (directory / "config.json").write_text(json.dumps({
+        "backgroundTasks": [{
+            "id": "smoke-local", "name": "Local sample", "file": receipt.name,
+            "script": script, "args": ["--smoke-test"], "expected": {"started_utc": stamp}, "total": 2,
+        }],
+        "hosts": [{
+            "name": "Offline", "target": "offline-host", "scheduler": "slurm",
+            "backgroundTasks": [{
+                "id": "smoke-remote", "name": "Remote sample", "file": "/tmp/smoke-status.json",
+                "script": "worker.py", "args": [], "expected": {"started_utc": stamp}, "total": 4,
+            }],
+        }],
+    }), encoding="utf-8")
+
+    def fake_ssh(command, *, input, **options):
+        if (command[-2:] != ["offline-host", "python3 -B -"] or not options.get("capture_output")
+                or b"def probe(" not in input or b"def background_rows(" not in input):
+            raise ValueError("Unexpected SSH smoke invocation")
+        rows = {
+            "scheduler": [{"id": "17", "name": "Scheduled sample", "state": "queued"}],
+            "background": [{
+                "id": "bg-smoke-remote", "state": "running", "done": 3, "total": 4,
+                "stamp": now.timestamp(), "attempt": "offline-attempt",
+            }],
+        }
+        stdout = b"SSH banner\nHPC_RESULT=" + json.dumps(rows).encode("utf-8") + b"\n"
+        return CompletedProcess(command, 0, stdout, b"")
+
+    with patch.object(collect, "ssh_executable", return_value="offline-ssh"), patch.object(
+            collect.subprocess, "run", side_effect=fake_ssh) as ssh:
+        result = parse_snapshot(collect.main())
+    jobs = {job["id"]: job for job in result["jobs"]}
+    if (ssh.call_count != 1 or result["errors"] or set(jobs) != {"17", "bg-smoke-remote", "bg-smoke-local"}
+            or jobs["17"]["state"] != "queued"
+            or (jobs["bg-smoke-remote"]["state"], jobs["bg-smoke-remote"].get("progress")) != ("running", 0.75)
+            or (jobs["bg-smoke-local"]["state"], jobs["bg-smoke-local"].get("progress")) != ("running", 0.5)
+            or not (directory / "snapshot.json").is_file()):
+        raise ValueError("Unexpected collection smoke result")
+
+
 def make_app():
     app = QApplication([sys.argv[0]])
     app.setApplicationName(APP_NAME)
@@ -567,7 +649,7 @@ def main(argv=None):
     parser = argparse.ArgumentParser(prog=APP_NAME)
     parser.add_argument("--demo", action="store_true", help="show offline sample jobs")
     parser.add_argument("--background", action="store_true", help="start without opening the details window")
-    parser.add_argument("--smoke-test", action="store_true", help="exercise the UI offline and exit")
+    parser.add_argument("--smoke-test", action="store_true", help="exercise the UI and collector offline and exit")
     args = parser.parse_args(argv)
     if args.smoke_test:
         variables = ("HPC_DATA", "HOME", "USERPROFILE", "QT_QPA_PLATFORM")
@@ -578,7 +660,16 @@ def main(argv=None):
                 home.mkdir()
                 os.environ.update(HOME=str(home), USERPROFILE=str(home), HPC_DATA=str(directory),
                                   QT_QPA_PLATFORM="offscreen")
-                return smoke_test(make_app(), directory)
+                result = smoke_test(make_app(), directory)
+                if result != 0:
+                    return result
+                try:
+                    collection_smoke(directory)
+                except Exception as exc:
+                    if sys.stderr is not None:
+                        print(f"Collection smoke test failed: {exc}", file=sys.stderr)
+                    return 2
+                return 0
         finally:
             for variable, value in original.items():
                 if value is None:

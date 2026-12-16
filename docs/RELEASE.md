@@ -1,0 +1,3 @@
+# Private release recovery
+
+A failed publication may leave a draft. Do not delete it automatically. Check that the repository is still private, the tag still points to the intended commit on main, and no newer stable release has been published. Inspect the draft and its four assets, download them, compare the checksum manifest with the original build manifest and verify each SHA-256 digest. Investigate and resolve the failure before proceeding. A maintainer may publish the verified draft as latest only after these checks; if any check fails, leave it unpublished and investigate. A rerun deliberately refuses to overwrite an existing release or draft.

@@ -9,7 +9,7 @@ $build = Join-Path $repo '.build/windows'
 $artifacts = Join-Path $build 'artifacts'
 $dist = Join-Path $build 'dist'
 $bundle = Join-Path $dist 'ClusterETA'
-$version = '0.4.0'
+$version = '0.5.0'
 
 $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
 if ($compiler) {
@@ -50,6 +50,15 @@ try {
         throw 'The PyInstaller distribution license was not found.'
     }
     Copy-Item -LiteralPath $pyInstallerLicense -Destination (Join-Path $licenses 'PyInstaller-LICENSE.txt')
+
+    foreach ($package in @('psutil', 'pywin32')) {
+        $paths = @(python -B -c "from importlib.metadata import distribution; d=distribution('$package'); print(*[p.locate() for p in d.files if p.name.lower() in ('license', 'license.txt', 'license.md')], sep='\n')")
+        $sources = @($paths | Where-Object { $_ -and (Test-Path -LiteralPath $_ -PathType Leaf) })
+        if ($sources.Count -eq 0) { throw "License not found for $package" }
+        for ($i = 0; $i -lt $sources.Count; $i++) {
+            Copy-Item -LiteralPath $sources[$i] -Destination (Join-Path $licenses "$package-LICENSE-$i.txt")
+        }
+    }
 
     foreach ($license in @('lgpl-3.0', 'gpl-3.0')) {
         Invoke-WebRequest -Uri "https://www.gnu.org/licenses/$license.txt" `

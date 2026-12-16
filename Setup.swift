@@ -33,7 +33,8 @@ private enum SetupService {
     }
 
     static func request(_ fields: [String: String]) async throws -> SetupReply {
-        guard let script = Bundle.main.url(forResource: "setup_host", withExtension: "py") else {
+        guard let script = Bundle.main.url(forResource: "setup_host", withExtension: "py"),
+              let python = LocalPython.executable else {
             throw Failure.missingResource
         }
         return try await Task.detached(priority: .utility) {
@@ -42,8 +43,8 @@ private enum SetupService {
             let process = Process()
             let input = Pipe()
             let output = Pipe()
-            process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-            process.arguments = ["-B", script.path]
+            process.executableURL = python
+            process.arguments = LocalPython.arguments(for: script)
             process.standardInput = input
             process.standardOutput = output
             process.standardError = FileHandle.nullDevice
@@ -558,22 +559,26 @@ struct SetupView: View {
     }
 
     private func copySnippet(_ client: String) {
-        guard let script = Bundle.main.url(forResource: "mcp_server", withExtension: "py") else {
+        guard let script = Bundle.main.url(forResource: "mcp_server", withExtension: "py"),
+              let python = LocalPython.executable else {
             notice = nil
             saveError = "missingResource"
             return
         }
-        let command = "/usr/bin/python3"
-        let args = ["-B", script.path, "--demo"]
+        let command = python.path
+        let args = LocalPython.arguments(for: script) + ["--demo"]
         let snippet: String
         switch client {
         case "Codex":
             let encoder = JSONEncoder()
             encoder.outputFormatting = [.withoutEscapingSlashes]
-            guard let data = try? encoder.encode(args), let arguments = String(data: data, encoding: .utf8) else {
+            guard let commandData = try? encoder.encode(command),
+                  let commandLiteral = String(data: commandData, encoding: .utf8),
+                  let argumentsData = try? encoder.encode(args),
+                  let arguments = String(data: argumentsData, encoding: .utf8) else {
                 return
             }
-            snippet = "[mcp_servers.clustereta]\ncommand = \"\(command)\"\nargs = \(arguments)\n"
+            snippet = "[mcp_servers.clustereta]\ncommand = \(commandLiteral)\nargs = \(arguments)\n"
         default:
             var server: [String: Any] = ["command": command, "args": args]
             if client == "Claude Code" { server["type"] = "stdio" }
@@ -635,8 +640,8 @@ struct SetupView: View {
             tr("The template could not be saved. Choose a folder you can write to and try again.",
                "无法保存模板。请选择有写入权限的文件夹后重试。")
         default:
-            tr("The setup helper could not respond. Check that /usr/bin/python3 is available and try again.",
-               "设置助手未能响应。请确认 /usr/bin/python3 可用后重试。")
+            tr("The setup helper could not respond. Reopen ClusterETA and try again.",
+               "设置助手未能响应。请重新打开 ClusterETA 后重试。")
         }
     }
 

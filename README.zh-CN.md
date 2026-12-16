@@ -2,9 +2,17 @@
 
 在 Mac 菜单栏、桌面浮窗和详情窗口查看多台集群上的作业。优先显示有剩余时间预测的作业。默认每 10 分钟刷新一次，也可手动刷新。应用退出或电脑休眠期间不采集。
 
+## 0.5.0 下载与快速开始
+
+有私有发布访问权限的用户可下载：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
+
+后台监控需要每次运行单独的状态 JSON。 Windows 本机监控请使用固定本地磁盘上自己拥有的文件，路径不得包含重解析点。Windows 安装包支持监控本机任务；命令行使用需安装 `packaging/windows/requirements.txt` 中的依赖。
+
+从源码构建时，macOS 执行 `bash packaging/macos/build.sh`，再执行 `bash packaging/macos/verify.sh .build/release/ClusterETA-macOS.dmg`；Windows 安装固定版本依赖和 Inno Setup 后，在 PowerShell 运行 `packaging/windows/build.ps1` 和 `packaging/windows/smoke.ps1`。下文构建说明适用于源码用户。
+
 ## Windows 预览版
 
-支持 Windows 10/11 x64。可从你有权访问的私有 GitHub Actions Artifacts 下载：安装版运行安装程序并按提示操作；便携版解压后运行 `ClusterETA.exe`。桌面应用不需要在本机安装 Python，也不需要 AI 账户。
+支持 Windows 10/11 x64。安装版运行安装程序并按提示操作；便携版解压后运行 `ClusterETA.exe`。桌面应用不需要在本机安装 Python，也不需要 AI 账户。
 
 首次启动时输入已有 SSH 别名，或输入主机名和用户名，也可选择已有私钥路径。请先通过系统 OpenSSH 核对首次连接的主机指纹。持续监控要求严格的非交互式 SSH 登录；程序不保存密码。远端需要 Python 3.6 以上，且非交互环境的 PATH 中有调度器命令。没有服务器时也可以使用离线演示。
 

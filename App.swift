@@ -165,6 +165,7 @@ struct Snapshot: Decodable {
 
 enum CollectorError: LocalizedError {
     case resourceMissing
+    case pythonMissing
     case failed(Int32)
     case invalidSnapshot
     case fixtureUnreadable
@@ -173,11 +174,33 @@ enum CollectorError: LocalizedError {
     var errorDescription: String? {
         switch self {
         case .resourceMissing: tr("应用包里缺少 collect.py。", "The app bundle is missing collect.py.")
+        case .pythonMissing: tr("应用缺少 Python 运行环境。请重新安装 ClusterETA。", "The Python runtime is unavailable. Reinstall ClusterETA.")
         case let .failed(code): tr("采集程序退出（代码 \(code)）。", "The collector exited with code \(code).")
         case .invalidSnapshot: tr("采集结果无法读取。", "The collected data could not be read.")
         case .fixtureUnreadable: tr("无法读取离线测试数据。", "The offline test data could not be read.")
         case .demoUnreadable: tr("无法读取应用包里的演示数据。", "The bundled demo data could not be read.")
         }
+    }
+}
+
+enum LocalPython {
+    static var executable: URL? {
+        #if CLUSTERETA_BUNDLED_PYTHON
+        #if arch(arm64)
+        let architecture = "arm64"
+        #elseif arch(x86_64)
+        let architecture = "x86_64"
+        #endif
+        guard let url = Bundle.main.resourceURL?.appendingPathComponent("Python/\(architecture)/bin/python3"),
+              FileManager.default.isExecutableFile(atPath: url.path) else { return nil }
+        return url
+        #else
+        return URL(fileURLWithPath: "/usr/bin/python3")
+        #endif
+    }
+
+    static func arguments(for script: URL) -> [String] {
+        ["-E", "-S", "-B", script.path]
     }
 }
 
@@ -203,9 +226,10 @@ enum Collector {
                 }
             } else {
                 guard let script else { throw CollectorError.resourceMissing }
+                guard let python = LocalPython.executable else { throw CollectorError.pythonMissing }
                 let process = Process()
-                process.executableURL = URL(fileURLWithPath: "/usr/bin/python3")
-                process.arguments = ["-B", script.path]
+                process.executableURL = python
+                process.arguments = LocalPython.arguments(for: script)
                 process.standardInput = FileHandle.nullDevice
                 process.standardError = FileHandle.nullDevice
                 let output = Pipe()

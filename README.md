@@ -4,11 +4,19 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.4 development preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. A Windows 10/11 x64 desktop preview is also available through private GitHub Actions Artifacts.
+**0.5.0 preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. A Windows 10/11 x64 desktop preview is also available.
+
+## Download and quick start
+
+For users with access to the private release: [macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg), [Windows installer](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe), [Windows portable ZIP](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip). Verify downloads against [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt). macOS 14+ supports Intel and Apple Silicon, without local Python or Xcode. Open the DMG, drag ClusterETA to Applications, then launch it. The app is ad hoc signed; Gatekeeper may require approval in Privacy & Security. Windows 10/11 x64 builds are unsigned. Unzip the portable package before running it. Local settings and history stay in the data directory below.
+
+Background monitoring needs a separate status JSON for each attempt. On Windows, use files you own on a fixed local drive, without reparse points. Windows local monitoring works in the installed bundle; CLI use requires the dependencies in `packaging/windows/requirements.txt`.
+
+For source builds, run `bash packaging/macos/build.sh` and `bash packaging/macos/verify.sh .build/release/ClusterETA-macOS.dmg` on macOS; on Windows run `packaging/windows/build.ps1` and `packaging/windows/smoke.ps1` in PowerShell after installing the pinned requirements and Inno Setup. The build instructions below are for source users.
 
 ## Windows preview
 
-Download the installer or portable package from the private GitHub Actions Artifacts available to you. For the installer, run it and follow the prompts. For the portable package, unzip it and run `ClusterETA.exe`. The desktop app needs no local Python or AI account.
+Run the installer and follow the prompts, or unzip the portable package and run `ClusterETA.exe`. The desktop app needs no local Python or AI account.
 
 On first launch, enter an existing SSH alias or a hostname and username; optionally select an existing private key. Verify the first host fingerprint with system OpenSSH. Monitoring requires a working, strict non-interactive SSH login; passwords are not stored. The remote host needs Python 3.6+ and scheduler commands on its non-interactive PATH. You can also try the offline demo without a host.
 

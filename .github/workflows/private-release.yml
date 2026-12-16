@@ -1,0 +1,125 @@
+name: Private release builds
+on:
+  push:
+    tags: ['v*']
+  workflow_dispatch:
+permissions:
+  contents: read
+env:
+  QT_QPA_PLATFORM: offscreen
+  PYTHONUTF8: '1'
+jobs:
+  guard:
+    if: ${{ github.event.repository.private && github.event.repository.visibility == 'private' }}
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+      - name: Validate release tag and main ancestry
+        if: github.event_name == 'push'
+        shell: bash
+        run: |
+          set -euo pipefail
+          tag="$GITHUB_REF_NAME"
+          [[ "$tag" =~ ^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$ ]]
+          python3 -c 'import sys; assert tuple(map(int, sys.argv[1][1:].split("."))) >= (0,5,0)' "$tag"
+          version="${tag#v}"
+          plist_version=$(python3 -c 'import plistlib; print(plistlib.load(open("Info.plist", "rb"))["CFBundleShortVersionString"])')
+          test "$version" = "$plist_version"
+          grep -Fxq "\$version = '$version'" packaging/windows/build.ps1
+          git merge-base --is-ancestor "${GITHUB_SHA}^{commit}" refs/remotes/origin/main
+  mac:
+    needs: guard
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - run: python3 -B -m unittest discover
+      - run: bash packaging/macos/build.sh
+      - run: bash packaging/macos/verify.sh .build/release/ClusterETA-macOS.dmg
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-mac
+          path: .build/release/ClusterETA-macOS.dmg
+          if-no-files-found: error
+          include-hidden-files: true
+  windows:
+    needs: guard
+    runs-on: windows-2022
+    steps:
+      - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@a26af69be951a213d495a4c3e4e4022e16d87065
+        with:
+          python-version: '3.12'
+          architecture: x64
+      - run: python -m pip install -r packaging/windows/requirements.txt
+      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_background test_background_collect test_win_background
+      - shell: pwsh
+        run: ./packaging/windows/build.ps1
+      - shell: pwsh
+        run: ./packaging/windows/smoke.ps1
+      - shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Path .build/release -Force | Out-Null
+          Copy-Item .build/windows/artifacts/ClusterETA-windows-x64-setup.exe .build/release/ClusterETA-Windows-Setup.exe
+          Copy-Item .build/windows/artifacts/ClusterETA-windows-x64-portable.zip .build/release/ClusterETA-Windows-Portable.zip
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: release-windows
+          path: |
+            .build/release/ClusterETA-Windows-Setup.exe
+            .build/release/ClusterETA-Windows-Portable.zip
+          if-no-files-found: error
+          include-hidden-files: true
+  publish:
+    if: ${{ github.event_name == 'push' && github.event.repository.private && github.event.repository.visibility == 'private' }}
+    needs: [guard, mac, windows]
+    runs-on: ubuntu-latest
+    concurrency:
+      group: private-release-publish
+      cancel-in-progress: false
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@fa0a91b85d4f404e444e00e005971372dc801d16
+        with:
+          pattern: release-*
+          merge-multiple: true
+          path: release
+      - name: Stage, verify and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh api --paginate "repos/$GH_REPO/releases?per_page=100" --slurp > "$RUNNER_TEMP/releases.json"
+          python3 -c 'import json,re,sys; data=json.load(open(sys.argv[1])); tag=sys.argv[2]; parse=lambda s: tuple(map(int,s[1:].split("."))); versions=[parse(r["tag_name"]) for page in data for r in page if not r["draft"] and not r["prerelease"] and re.fullmatch(r"v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)",r["tag_name"])]; assert not versions or parse(tag)>max(versions), "Release version is not newer"' "$RUNNER_TEMP/releases.json" "$TAG"
+          cd release
+          sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
+          cat > notes.txt <<'NOTES'
+          macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
+          Windows 10/11 x64. SSH access to your cluster is required for live monitoring.
+
+          macOS 14 及以上；应用使用临时签名，可能需要在隐私与安全中允许打开。
+          Windows 10/11 x64。实时监控需要集群 SSH 登录。
+          NOTES
+          test "$(gh api "repos/$GH_REPO" --jq .visibility)" = private
+          if gh release view "$TAG" >/dev/null 2>&1; then echo 'Release already exists' >&2; exit 1; fi
+          gh release create "$TAG" --verify-tag --draft --title "ClusterETA $TAG" --notes-file notes.txt ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip SHA256SUMS.txt
+          mkdir ../verify
+          gh release download "$TAG" --dir ../verify
+          cmp SHA256SUMS.txt ../verify/SHA256SUMS.txt
+          cd ../verify
+          test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
+          sha256sum -c SHA256SUMS.txt
+          test "$(gh api "repos/$GH_REPO" --jq .visibility)" = private
+          test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
+          gh release edit "$TAG" --draft=false --latest
