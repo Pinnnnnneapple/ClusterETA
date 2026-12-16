@@ -31,9 +31,18 @@ def label(row, host):
             return
         rule = rules[0]
         row["project"] = rule["project"]
-        for key, value in rule.get("purposes", {}).items():
-            if name.lower() == key.lower():
-                row["purpose"] = value
+        purposes = rule.get("purposes", {})
+        names = (name,)
+        if host.get("scheduler") == "lsf" and rule.get("normalizeLsfArrays") is True:
+            names += (re.sub(r"\s*\[[0-9,:%-]+\](?:%[1-9][0-9]*)?$", "", name),)
+        for candidate in names:
+            for key, value in purposes.items():
+                if candidate.lower() == key.lower():
+                    row["purpose"] = value
+                    return
+        if rule.get("defaultPurpose") and rule.get("purposePattern"):
+            if re.fullmatch(rule["purposePattern"], name):
+                row["purpose"] = rule["defaultPurpose"]
                 return
     else:
         cwd = PurePosixPath(row.get("cwd") or "/")
