@@ -12,6 +12,7 @@ import statistics
 import time
 from pathlib import Path
 from predict import enrich
+from identity import identify, label as label_job
 
 ROOT = Path(__file__).resolve().parent
 DATA = Path(os.environ.get("HPC_DATA", Path.home() / "Projects/HPCMonitorData"))
@@ -107,9 +108,9 @@ def snapshot(config, db, fetch=remote):
                     for field in ("id", "name", "state"):
                         if not isinstance(row[field], str):
                             raise ValueError(field)
-                    row.pop("cwd", None)
                     if row["name"] in h.get("workloads", {}):
                         row["workload"] = h["workloads"][row["name"]]
+                identify(rows, h, cache, now)
                 notes = [r.get("note") for r in rows]
                 history = copy.deepcopy(cache.get("history", {}))
                 enrich([r for r in rows if "receipts" not in r], history, now)
@@ -138,6 +139,8 @@ def snapshot(config, db, fetch=remote):
     for source in config.get("summaries", []):
         try:
             rows = list(local_rows(source))
+            for row in rows:
+                label_job(row, {})
             notes = [r["note"] for r in rows]
             enrich(rows, db.setdefault("summary:"+source["name"], {}), time.time())
             for r, note in zip(rows, notes):

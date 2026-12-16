@@ -1,6 +1,7 @@
 """Read-only scheduler and WRF status probe. Requires Python 3.6 on the cluster."""
 
 import getpass
+import hashlib
 import json
 import os
 import re
@@ -18,12 +19,12 @@ COMMAND_LIMIT = 2 * 1024 * 1024
 NAMELIST_LIMIT = 64 * 1024
 LOG_TAIL = 64 * 1024
 MAX_WRF_JOBS = 128
-LSF_FORMAT = (
-    "jobid jobindex stat submit_time start_time run_time slots exec_cwd job_name "
-    "delimiter='|'"
-)
+LSF_FIELDS = "jobid jobindex stat submit_time start_time run_time slots exec_cwd job_name"
+LSF_FORMAT = LSF_FIELDS + " finish_time command delimiter='|'"
+LSF_LEGACY_FORMAT = LSF_FIELDS + " delimiter='|'"
 PBS_ID = re.compile(r"\d+(?:\[[\d,: %\-]*\])?(?:\.[\w.-]+)?(?:@[\w.-]+)?")
 LSF_ID = re.compile(r"\d+(?:\[[\d,:%\-]+\])?(?:@[\w.-]+)?")
+LSF_ARRAY_SUFFIX = re.compile(r"\s*\[([\d,:%\-]+)\]$")
 SLURM_ID = re.compile(r"\d+(?:_\d+|_\[[\d,:%\-]+\]|\+\d+)?")
 STATES = {
     "lsf": {
@@ -105,7 +106,9 @@ def _query(argv):
     if tool == "bjobs" and message in EMPTY_LSF:
         return ""
     if code:
-        diagnostic = " ".join((stderr or stdout).split())[:160]
+        # Custom LSF stdout can contain full user commands, even on failure.
+        diagnostic = ("" if tool == "bjobs" and LSF_FORMAT in argv else
+                      " ".join((stderr or stdout).split())[:160])
         raise CommandExit(tool, code, diagnostic)
     if not stdout.strip() and stderr.strip():
         raise ProbeError("{} produced diagnostics without a snapshot".format(tool))
@@ -164,9 +167,18 @@ def _clock(value):
 
 
 def _job(jid, name, state, submit="", start="", run="", elapsed=None, resources="", cwd="",
-         limit=None):
+         limit=None, finish="", submitted=None):
     job = {"id": jid, "name": name, "state": state}
     start_epoch, precision = _clock(start)
+    submit_epoch, _ = _clock(submit if submitted is None else submitted)
+    if submit_epoch is not None:
+        job["submitted"] = submit_epoch
+    if finish and state in {"completed", "failed"}:
+        finish_epoch, finish_precision = _clock(finish)
+        if finish_epoch is not None:
+            finish_upper = finish_epoch + finish_precision - 1
+            if all(t is None or t <= finish_upper for t in (submit_epoch, start_epoch)):
+                job["finished"] = finish_upper
     if start_epoch is not None and state != "queued":
         job["start_hint"] = str(start_epoch)
         # A minute-resolution timestamp only proves freshness after that minute.
@@ -193,7 +205,7 @@ def _lsf_id(jid, array_index, name):
     if not LSF_ID.fullmatch(jid):
         raise ProbeError("bjobs returned an invalid job ID")
     if "[" not in jid:
-        suffix = re.search(r"\[([\d,:%\-]+)\]$", name)
+        suffix = LSF_ARRAY_SUFFIX.search(name)
         index = array_index if re.fullmatch(r"[1-9]\d*", array_index) else ""
         if not index and suffix:
             index = suffix.group(1)
@@ -203,11 +215,31 @@ def _lsf_id(jid, array_index, name):
     return jid
 
 
-def _lsf_jobs(output, wide=False):
+def _lsf_command_name(name, command):
+    command = _field(command.strip())
+    return bool(command and command in (name, LSF_ARRAY_SUFFIX.sub("", name)))
+
+
+def _lsf_command_like_name(name):
+    # A legacy listing may use the submitted command in place of a job name.
+    return bool(re.search(
+        r"[\x00-\x1f|;&<>`$]|(?:^|\s)(?:\.{0,2}/|--?\w)|"
+        r"^(?:env|(?:ba|z|c|tc)?sh|python[\d.]*|mpiexec|mpirun|srun)\s+",
+        name,
+    ))
+
+
+def _lsf_jobs(output, wide=False, extended=False):
     jobs = []
-    for line in output.splitlines():
+    lines = output.split("\n")
+    if lines[-1] == "":
+        lines.pop()
+    for line in lines:
         if not line.strip():
+            if extended:
+                raise ProbeError("unexpected bjobs extended format")
             continue
+        finish = command = ""
         if wide:
             if line.split()[:1] == ["JOBID"]:
                 continue
@@ -228,7 +260,25 @@ def _lsf_jobs(output, wide=False):
             index, start, elapsed, cwd = "", "", None, ""
             resources = "queue=" + queue if _field(queue) else ""
         else:
-            fields = [part.strip() for part in line.split("|")]
+            fields = line.split("|", 10)
+            if extended and len(fields) != 11:
+                raise ProbeError("unexpected bjobs extended format")
+            if len(fields) == 11:
+                command = fields.pop()
+                finish = fields.pop()
+                if "|" in command:
+                    # A default job name may repeat the piped command on both
+                    # sides of finish_time, including every embedded delimiter.
+                    tail = (fields[8] + "|" + finish + "|" + command).split("|")
+                    middle = len(tail) // 2
+                    name_candidate = "|".join(tail[:middle]).strip()
+                    command_candidate = "|".join(tail[middle + 1:])
+                    if len(tail) % 2 and _lsf_command_name(name_candidate, command_candidate):
+                        fields[8], finish, command = name_candidate, tail[middle], command_candidate
+                finish = re.sub(r"\s+[ELX]$", "", finish.strip())
+                if extended and _field(finish) and _clock(finish)[0] is None:
+                    raise ProbeError("unexpected bjobs finish time")
+            fields = [part.strip() for part in fields]
             if len(fields) == 1:
                 fields = line.split(maxsplit=2)
             if len(fields) == 3:  # Older site-specific jobid/stat/name format.
@@ -244,15 +294,34 @@ def _lsf_jobs(output, wide=False):
         if not name or not re.fullmatch(r"[A-Z_]+", raw):
             raise ProbeError("unexpected bjobs job record")
         state = STATES["lsf"].get(raw, "unknown")
-        jobs.append(_job(_lsf_id(jid, index, name), name, state, submit, start,
-                         elapsed=elapsed, resources=resources, cwd=cwd))
+        jid = _lsf_id(jid, index, name)
+        encoded = command.encode("utf-8")
+        command_text = _field(command.strip())
+        # With no display width requested, a value at LSF's command limit can
+        # still be incomplete. Marker or decode-loss cases are also ambiguous.
+        complete_command = (command_text and len(encoded) < 4094
+                            and not re.search(r"[\x00\r\ufffd]", command)
+                            and not re.search(r"^\.{3}|\.{3}$|^…|…$|[<\[]truncated[>\]]$",
+                                              command_text, flags=re.IGNORECASE))
+        if _lsf_command_name(name, command) or (not complete_command and _lsf_command_like_name(name)):
+            name = "Job " + jid
+        # LSF's finish display is an estimate except for DONE and EXIT jobs.
+        job = _job(jid, name, state, submit, start, elapsed=elapsed, resources=resources,
+                   cwd=cwd, finish=finish if raw in {"DONE", "EXIT"} else "")
+        if complete_command:
+            job["commandKey"] = hashlib.sha256(encoded).hexdigest()
+        jobs.append(job)
     return jobs
 
 
 def _lsf():
     try:
-        return _lsf_jobs(_query(["bjobs", "-a", "-noheader", "-o", LSF_FORMAT]))
-    except CommandExit:
+        return _lsf_jobs(_query(["bjobs", "-a", "-noheader", "-o", LSF_FORMAT]), extended=True)
+    except ProbeError:
+        pass
+    try:
+        return _lsf_jobs(_query(["bjobs", "-a", "-noheader", "-o", LSF_LEGACY_FORMAT]))
+    except ProbeError:
         return _lsf_jobs(_query(["bjobs", "-a", "-w"]), wide=True)
 
 
@@ -319,7 +388,8 @@ def _pbs_jobs(output, username):
                          fields.get("stime", ""), fields.get("run_count", ""),
                          _wall_seconds(fields.get("resources_used.walltime", "")),
                          resources, cwd,
-                         _wall_seconds(fields.get("Resource_List.walltime", ""))))
+                         _wall_seconds(fields.get("Resource_List.walltime", "")),
+                         finish=fields.get("obittime", ""), submitted=fields.get("ctime", "")))
     return jobs
 
 
@@ -345,6 +415,7 @@ def _slurm_jobs(output, accounting=False):
         if not line.strip():
             continue
         fields = [part.strip() for part in line.split("|")]
+        finish = fields.pop() if accounting and len(fields) == 11 else ""
         if len(fields) != 10:
             raise ProbeError("unexpected {} format".format("sacct" if accounting else "squeue"))
         jid, raw, submit, start, runtime, cpus, nodes, wall, cwd, name = fields
@@ -358,7 +429,7 @@ def _slurm_jobs(output, accounting=False):
                              if re.fullmatch(r"[1-9]\d*", count))
         jobs.append(_job(jid, name, state, submit, start,
                          elapsed=_wall_seconds(runtime), resources=resources, cwd=cwd,
-                         limit=_wall_seconds(wall)))
+                         limit=_wall_seconds(wall), finish=finish))
     return jobs
 
 
@@ -371,7 +442,7 @@ def _slurm(username):
         recent = _slurm_jobs(_query([
             "sacct", "--allocations", "--noheader", "--parsable2", "--user=" + username,
             "--starttime=" + datetime.fromtimestamp(time.time() - 86400).strftime("%Y-%m-%dT%H:%M:%S"),
-            "--format=JobID%100,State%32,Submit,Start,ElapsedRaw,AllocCPUS,NNodes,Timelimit,WorkDir%4096,JobName%4096",
+            "--format=JobID%100,State%32,Submit,Start,ElapsedRaw,AllocCPUS,NNodes,Timelimit,WorkDir%4096,JobName%4096,End",
         ]), accounting=True)
     except ProbeError:
         return current

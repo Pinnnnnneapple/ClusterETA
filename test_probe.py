@@ -1,6 +1,9 @@
 """Synthetic scheduler and WRF probe fixtures. No SSH or real scheduler calls."""
 
+import hashlib
+import json
 import os
+from datetime import datetime
 from pathlib import Path
 import subprocess
 import sys
@@ -31,13 +34,83 @@ class SchedulerTests(unittest.TestCase):
         self.assertNotEqual(jobs[0]["attempt"], jobs[1]["attempt"])
         self.assertNotIn("start_hint", jobs[1])
 
+    def test_lsf_retry_evidence_uses_actual_finish_and_full_command(self):
+        command = "worker --token=sample | grep x || cat"
+        prefix = "{}|-|{}|Dec 16 10:02|Dec 16 10:03|42|8|/work/example|model|"
+        output = "\n".join(prefix.format(jid, state) + finish + "|" + cmd for
+                           jid, state, finish, cmd in (
+            (124, "EXIT", "Dec 16 10:56 L", command),
+            (125, "DONE", "Dec 16 10:56:20", command + " "),
+            (126, "RUN", "Dec 16 11:56 L", command),
+            (127, "ZOMBI", "Dec 16 10:56", command),
+        ))
+        year = 2026
+        now = datetime(year, 12, 16, 11)
+        with patch.object(probe, "datetime", wraps=datetime) as local_clock, \
+                patch.object(probe.time, "time", return_value=now.timestamp()):
+            local_clock.now.return_value = now
+            first, second, running, zombie = probe._lsf_jobs(output, extended=True)
+        self.assertEqual(first["submitted"], int(datetime(year, 12, 16, 10, 2).timestamp()))
+        self.assertEqual(first["finished"], int(datetime(year, 12, 16, 10, 56, 59).timestamp()))
+        self.assertEqual(second["finished"], int(datetime(year, 12, 16, 10, 56, 20).timestamp()))
+        self.assertEqual(first["elapsed"], 42)
+        self.assertEqual(first["commandKey"], hashlib.sha256(command.encode()).hexdigest())
+        self.assertEqual(running["commandKey"], first["commandKey"])
+        self.assertNotEqual(second["commandKey"], first["commandKey"])
+        self.assertNotIn("finished", running)
+        self.assertNotIn("finished", zombie)
+        self.assertNotIn("--token", json.dumps([first, second, running, zombie]))
+
+    def test_lsf_rejects_incomplete_commands_and_hides_default_job_name(self):
+        prefix = "124|2|PEND|Dec 16 10:02|-|-|-|-|"
+        for command in ("worker --token=sample", "worker --token=sample | head -1"):
+            with self.subTest(command=command):
+                job, = probe._lsf_jobs(prefix + command + " [2]|-|" + command, extended=True)
+                self.assertEqual(job["id"], "124[2]")
+                self.assertEqual(job["commandKey"], hashlib.sha256(command.encode()).hexdigest())
+                self.assertNotIn("--token", json.dumps(job))
+        for missing in ("", "-", "worker ...", "…worker", "worker\ufffd", "x" * 4094):
+            with self.subTest(missing=missing[:20]):
+                job, = probe._lsf_jobs(prefix + "model|-|" + missing)
+                self.assertNotIn("commandKey", job)
+
+    def test_lsf_legacy_format_fallback_keeps_details(self):
+        legacy = "123|1|RUN|Dec 15 09:00|Dec 15 11:00|420|16|/work/example|wrf member [1]"
+        with patch.object(probe, "_query", side_effect=[
+            probe.CommandExit("bjobs", 1, "unknown field"), legacy,
+        ]) as query:
+            job, = probe._lsf()
+        self.assertEqual(query.call_count, 2)
+        self.assertEqual(query.call_args_list[0][0][0][-1], probe.LSF_FORMAT)
+        self.assertEqual(query.call_args_list[1][0][0][-1], probe.LSF_LEGACY_FORMAT)
+        self.assertEqual(job["cwd"], "/work/example")
+        self.assertEqual(job["elapsed"], 420)
+        self.assertNotIn("commandKey", job)
+        self.assertNotIn("finished", job)
+
+    def test_lsf_falls_back_on_bounded_or_malformed_extended_output(self):
+        legacy = "123|-|RUN|Dec 15 09:00|Dec 15 11:00|420|16|/work/example|worker --token=sample"
+        partial = "123|-|RUN|Dec 15 09:00|Dec 15 11:00|420|16|/work/example|model|-|worker"
+        for extended in (probe.ProbeError("bjobs output exceeded the limit"),
+                         partial + "\n42 RUN continuation",
+                         partial + "\n\n"):
+            with self.subTest(extended=extended), patch.object(probe, "_query", side_effect=[
+                extended, legacy,
+            ]) as query:
+                job, = probe._lsf()
+                self.assertEqual(query.call_count, 2)
+                self.assertEqual(job["name"], "Job 123")
+                self.assertEqual(job["elapsed"], 420)
+                self.assertNotIn("commandKey", job)
+
     def test_lsf_wide_fallback(self):
         wide = """\
 JOBID USER STAT QUEUE FROM_HOST EXEC_HOST JOB_NAME SUBMIT_TIME
 555 demo USUSP compute login host sample model[9] Dec 16 09:00
 """
         with patch.object(probe, "_query", side_effect=[
-            probe.CommandExit("bjobs", 1, "unknown field"), wide,
+            probe.CommandExit("bjobs", 1, "unknown field"),
+            probe.CommandExit("bjobs", 1, "unknown option"), wide,
         ]) as query:
             job, = probe.probe({"scheduler": "lsf"})
         self.assertEqual(query.call_args[0][0], ["bjobs", "-a", "-w"])
@@ -52,6 +125,7 @@ Job Id: 12[4].server
     job_state = R
     ctime = Tue Dec 15 13:01:02 2026
     stime = Tue Dec 15 13:11:02 2026
+    obittime = Tue Dec 15 13:21:02 2026
     run_count = 3
     resources_used.walltime = 02:03:04
     Resource_List.walltime = 240:00:00
@@ -62,10 +136,13 @@ Job Id: 13.server
     Job_Name = finished
     job_state = F
     Exit_status = 0
+    obittime = Tue Dec 15 13:21:02 2026
 Job Id: 14.server
     Job_Name = crashed
     job_state = C
     exit_status = -11
+    qtime = Tue Dec 15 13:01:02 2026
+    mtime = Tue Dec 15 13:21:02 2026
 Job Id: 15.server
     Job_Name = inaccessible
     job_state = F
@@ -82,6 +159,11 @@ Job Id: 16.server
         self.assertEqual(jobs[0]["limit"], 864000)
         self.assertEqual(jobs[0]["resources"], "ncpus=24")
         self.assertTrue(jobs[0]["attempt"].endswith("|3"))
+        self.assertEqual(jobs[0]["submitted"], int(datetime(2026, 12, 15, 13, 1, 2).timestamp()))
+        self.assertNotIn("finished", jobs[0])
+        self.assertEqual(jobs[1]["finished"], int(datetime(2026, 12, 15, 13, 21, 2).timestamp()))
+        self.assertNotIn("submitted", jobs[2])
+        self.assertNotIn("finished", jobs[2])
 
     def test_pbs_table_with_history(self):
         table = """\
@@ -115,8 +197,8 @@ Job Id: 13.server
         current = ("42_1|SUSPENDED|2026-12-15T00:00:00|2026-12-15T00:00:03"
                    "|1-01:23:45|32|2|2-00:00:00|/work/a|array task\n")
         history = """\
-42_1|TIMEOUT|2026-12-14T01:02:03|2026-12-14T01:02:04|12|32|2|01:00:00|/work/a|array task
-42_2|CANCELLED by 1234|2026-12-15T01:02:03|2026-12-15T01:02:04|12|32|2|01:00:00|/work/b|array task
+42_1|TIMEOUT|2026-12-14T01:02:03|2026-12-14T01:02:04|12|32|2|01:00:00|/work/a|array task|2026-12-14T01:02:16
+42_2|CANCELLED by 1234|2026-12-15T01:02:03|2026-12-15T01:02:04|12|32|2|01:00:00|/work/b|array task|2026-12-15T01:02:16
 42_2.batch|FAILED|2026-12-15T01:02:03|2026-12-15T01:02:04|12|32|2|01:00:00|/work/b|array task
 """
         with patch.object(probe, "_query", side_effect=[current, history]):
@@ -127,6 +209,9 @@ Job Id: 13.server
         self.assertEqual(jobs[0]["limit"], 172800)
         self.assertEqual(jobs[0]["resources"], "nodes=2,cpus=32")
         self.assertEqual(jobs[1]["cwd"], "/work/b")
+        self.assertEqual(jobs[0]["submitted"], int(datetime(2026, 12, 15, 0, 0).timestamp()))
+        self.assertNotIn("finished", jobs[0])
+        self.assertEqual(jobs[1]["finished"], int(datetime(2026, 12, 15, 1, 2, 16).timestamp()))
 
     def test_empty_snapshots_and_failed_snapshots(self):
         self.assertEqual(probe._lsf_jobs(""), [])

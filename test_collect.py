@@ -65,3 +65,14 @@ class TestIntegration(unittest.TestCase):
         collect.receipt_forecast(row,4000)
         self.assertEqual(row["state"],"stalled")
         self.assertNotIn("eta",row)
+
+    def test_local_project_label(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder)/"report.json"
+            path.write_text(json.dumps(dict(checked_bjt="2026-01-01 11:30:20 BJT",
+                                            case=dict(completed=5,total=5,state="verified"))))
+            config = dict(hosts=[dict(name="lab",target="login",scheduler="pbs")],
+                          summaries=[dict(name="Study",file=str(path))])
+            result = collect.snapshot(config,{},lambda _:[])
+            self.assertEqual(result["errors"],[])
+            self.assertEqual(result["jobs"][0]["project"],"Study")

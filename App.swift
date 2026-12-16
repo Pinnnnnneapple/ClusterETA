@@ -4,7 +4,7 @@ import SwiftUI
 import UserNotifications
 
 enum JobState: String, CaseIterable {
-    case running, queued, failed, completed, stalled, unknown, stale, paused
+    case running, queued, failed, completed, stalled, unknown, stale, paused, resolved
 
     init(value: String) {
         self = Self(rawValue: value) ?? .unknown
@@ -20,6 +20,7 @@ enum JobState: String, CaseIterable {
         case .unknown: "未知"
         case .stale: "状态过期"
         case .paused: "已暂停"
+        case .resolved: "已解决"
         }
     }
 
@@ -30,7 +31,7 @@ enum JobState: String, CaseIterable {
         case .failed: .red
         case .completed: .green
         case .stalled: .orange
-        case .unknown, .stale: .secondary
+        case .unknown, .stale, .resolved: .secondary
         case .paused: .purple
         }
     }
@@ -48,6 +49,7 @@ enum JobState: String, CaseIterable {
         case .paused: 4
         case .stale, .unknown: 5
         case .completed: 6
+        case .resolved: 7
         }
     }
 }
@@ -62,11 +64,32 @@ struct Job: Decodable {
     let elapsed: Double?
     let note: String?
     let group: String?
+    let project: String?
+    let purpose: String?
+    let resolvedBy: String?
+    let retryOf: String?
 
     var key: [String] { [host, id] }
-    var status: JobState { JobState(value: state) }
+    var status: JobState {
+        let reported = JobState(value: state)
+        if reported == .failed && resolvedBy?.isEmpty == false { return .resolved }
+        return reported
+    }
+    var isResolvedFailure: Bool {
+        status == .resolved || (status == .stale && resolvedBy?.isEmpty == false)
+    }
+    var requiresAttention: Bool {
+        status.isAlert || status == .unknown || (status == .stale && !isResolvedFailure)
+    }
     var isSummary: Bool { id.hasPrefix("@") }
-    var title: String { name.isEmpty ? id : name }
+    var schedulerTitle: String { name.isEmpty ? id : name }
+    var title: String {
+        let parts = [project, purpose ?? schedulerTitle].compactMap { label -> String? in
+            guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else { return nil }
+            return label
+        }
+        return parts.isEmpty ? schedulerTitle : parts.joined(separator: " · ")
+    }
     var fraction: Double? {
         guard let progress, progress.isFinite else { return nil }
         return min(1, max(0, progress))
@@ -74,8 +97,10 @@ struct Job: Decodable {
 
     var location: String {
         if isSummary { return host }
-        return "\(host) · \(id)"
+        return Self.location(host: host, id: id)
     }
+
+    static func location(host: String, id: String) -> String { "\(host) · \(id)" }
 }
 
 struct Snapshot: Decodable {
@@ -165,6 +190,12 @@ final class Monitor: ObservableObject {
         } ?? []
     }
 
+    var compactJobs: [Job] { jobs.filter { !$0.isResolvedFailure } }
+
+    var attentionCount: Int {
+        snapshot?.jobs.count { !$0.isSummary && $0.requiresAttention } ?? 0
+    }
+
     func count(where includes: (JobState) -> Bool) -> Int {
         snapshot?.jobs.reduce(into: 0) { count, job in
             if !job.isSummary && includes(job.status) { count += 1 }
@@ -191,7 +222,9 @@ final class Monitor: ObservableObject {
                     let rows = previous.jobs.map { job in
                         Job(host: job.host, id: job.id, name: job.name, state: "stale",
                             progress: job.progress, eta: nil, elapsed: job.elapsed,
-                            note: "刷新失败 · 上次记录", group: job.group)
+                            note: "刷新失败 · 上次记录", group: job.group,
+                            project: job.project, purpose: job.purpose,
+                            resolvedBy: job.resolvedBy, retryOf: job.retryOf)
                     }
                     snapshot = Snapshot(updated: previous.updated, jobs: rows, errors: [])
                 }
@@ -362,6 +395,8 @@ struct Remaining: View {
 struct JobDetailRow: View {
     let asOf: Date
     let job: Job
+    let availableJobKeys: Set<[String]>
+    let showRelatedJob: (String) -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -376,10 +411,16 @@ struct JobDetailRow: View {
                     .font(.callout.weight(.semibold))
                     .lineLimit(1)
                     .help(job.title)
-                Text(job.location)
+                Text(job.title == job.schedulerTitle || job.name.isEmpty ? job.location : "\(job.location) · \(job.name)")
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
+                if let id = job.resolvedBy, !id.isEmpty {
+                    relation("成功补跑", id: id)
+                }
+                if let id = job.retryOf, !id.isEmpty {
+                    relation("补跑自", id: id)
+                }
                 if let note = job.note, !note.isEmpty {
                     Text(note)
                         .font(.caption)
@@ -422,6 +463,25 @@ struct JobDetailRow: View {
             RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line)
         }
     }
+
+    @ViewBuilder
+    private func relation(_ label: String, id: String) -> some View {
+        let text = "\(label) · \(id)"
+        Group {
+            if availableJobKeys.contains([job.host, id]) {
+                Button {
+                    showRelatedJob(Job.location(host: job.host, id: id))
+                } label: {
+                    Text(text).underline()
+                }
+                .buttonStyle(.plain)
+            } else {
+                Text(text).textSelection(.enabled)
+            }
+        }
+        .font(.caption)
+        .foregroundStyle(.secondary)
+    }
 }
 
 enum Filter: String, CaseIterable, Identifiable {
@@ -430,6 +490,7 @@ enum Filter: String, CaseIterable, Identifiable {
     case queued = "排队中"
     case attention = "需关注"
     case completed = "已完成"
+    case resolved = "已解决"
 
     var id: Self { self }
 
@@ -438,8 +499,9 @@ enum Filter: String, CaseIterable, Identifiable {
         case .all: true
         case .active: job.status == .running
         case .queued: job.status == .queued
-        case .attention: job.status.isAlert || job.status == .stale || job.status == .unknown
+        case .attention: job.requiresAttention
         case .completed: job.status == .completed
+        case .resolved: job.isResolvedFailure
         }
     }
 }
@@ -453,13 +515,17 @@ struct Dashboard: View {
     private var matchingJobs: [Job] {
         let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
         return monitor.jobs.filter { job in
-            filter.includes(job) && (needle.isEmpty || [job.title, job.host, job.id, job.group, job.note].contains {
+            guard filter.includes(job) else { return false }
+            if needle.isEmpty || job.location.localizedCaseInsensitiveCompare(needle) == .orderedSame { return true }
+            return [job.title, job.name, job.host, job.id, job.group, job.note, job.resolvedBy, job.retryOf].contains {
                 $0?.localizedCaseInsensitiveContains(needle) == true
-            })
+            }
         }
     }
 
     var body: some View {
+        let jobs = matchingJobs
+        let availableJobKeys = Set(monitor.snapshot?.jobs.map(\.key) ?? [])
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 15) {
                 HStack(spacing: 11) {
@@ -481,7 +547,7 @@ struct Dashboard: View {
                 HStack(spacing: 8) {
                     MetricCard(value: monitor.count { $0 == .running }, label: "运行中", symbol: "bolt", color: Palette.teal)
                     MetricCard(value: monitor.count { $0 == .queued }, label: "排队中", symbol: "clock", color: .blue)
-                    MetricCard(value: monitor.count { $0.isAlert || $0 == .stale || $0 == .unknown }, label: "需关注", symbol: "exclamationmark.circle", color: .orange)
+                    MetricCard(value: monitor.attentionCount, label: "需关注", symbol: "exclamationmark.circle", color: .orange)
                     MetricCard(value: monitor.count { $0 == .completed }, label: "已完成", symbol: "checkmark.circle", color: .green)
                 }
                 HStack(spacing: 10) {
@@ -489,7 +555,7 @@ struct Dashboard: View {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        TextField("按任务名、集群或编号搜索", text: $query)
+                        TextField("搜索项目、用途、任务名或编号", text: $query)
                             .textFieldStyle(.plain)
                         if !query.isEmpty {
                             Button {
@@ -533,7 +599,7 @@ struct Dashboard: View {
                         .padding(10)
                         .background(.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    if matchingJobs.isEmpty {
+                    if jobs.isEmpty {
                         Text(emptyMessage)
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -541,8 +607,11 @@ struct Dashboard: View {
                             .padding(.vertical, 28)
                     }
                     LazyVStack(spacing: 7) {
-                        ForEach(matchingJobs, id: \.key) { job in
-                            JobDetailRow(asOf: monitor.updateDate ?? Date(), job: job)
+                        ForEach(jobs, id: \.key) { job in
+                            JobDetailRow(asOf: monitor.updateDate ?? Date(), job: job, availableJobKeys: availableJobKeys) { location in
+                                filter = .all
+                                query = location
+                            }
                         }
                     }
                 }
@@ -606,6 +675,7 @@ struct MenuView: View {
     let quit: () -> Void
 
     var body: some View {
+        let jobs = monitor.compactJobs.prefix(5)
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 Mark(size: 32)
@@ -624,7 +694,7 @@ struct MenuView: View {
             HStack(spacing: 10) {
                 countLabel("运行", monitor.count { $0 == .running }, Palette.teal)
                 countLabel("排队", monitor.count { $0 == .queued }, .blue)
-                countLabel("需关注", monitor.count { $0.isAlert || $0 == .stale || $0 == .unknown }, .orange)
+                countLabel("需关注", monitor.attentionCount, .orange)
             }
             if !monitor.errors.isEmpty {
                 Label("采集异常 · \(monitor.errors.count) 条", systemImage: "exclamationmark.triangle")
@@ -632,10 +702,10 @@ struct MenuView: View {
                     .foregroundStyle(.secondary)
                     .help(monitor.errors.joined(separator: "\n"))
             }
-            if !monitor.jobs.isEmpty {
+            if !jobs.isEmpty {
                 Divider()
                 VStack(spacing: 8) {
-                    ForEach(monitor.jobs.prefix(5), id: \.key) { job in
+                    ForEach(jobs, id: \.key) { job in
                         CompactJob(asOf: monitor.updateDate ?? Date(), job: job)
                     }
                 }
@@ -669,7 +739,7 @@ struct DesktopView: View {
     let hide: () -> Void
 
     private var featuredJobs: [Job] {
-        Array(monitor.jobs.filter { $0.status != .completed }.prefix(3))
+        Array(monitor.compactJobs.filter { $0.status != .completed }.prefix(3))
     }
 
     var body: some View {
