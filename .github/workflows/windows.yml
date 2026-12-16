@@ -1,4 +1,4 @@
-name: Windows private builds
+name: Windows builds
 
 on:
   push:
@@ -14,7 +14,7 @@ env:
 
 jobs:
   linux-tests:
-    if: ${{ github.event.repository.private && github.event.repository.visibility == 'private' }}
+    if: ${{ github.repository == 'Pinnnnnneapple/ClusterETA' && github.repository_id == '1498660450' && github.event.repository.fork == false }}
     runs-on: ubuntu-24.04
     timeout-minutes: 15
     steps:
@@ -31,7 +31,7 @@ jobs:
       - run: python -B windows_app.py --smoke-test
 
   windows-build:
-    if: ${{ github.event.repository.private && github.event.repository.visibility == 'private' }}
+    if: ${{ github.repository == 'Pinnnnnneapple/ClusterETA' && github.repository_id == '1498660450' && github.event.repository.fork == false }}
     runs-on: windows-2022
     timeout-minutes: 25
     steps:

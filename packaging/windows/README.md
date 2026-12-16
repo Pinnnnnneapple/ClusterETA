@@ -28,5 +28,5 @@ Output in `.build/windows/artifacts/`:
 
 Uninstall deletes the app's `ClusterETA` autorun value for the current user,
 not configuration, snapshots, or other user data. The workflow stores the
-three files in a private Actions artifact named `ClusterETA-windows-x64`. It
+three files in an Actions artifact named `ClusterETA-windows-x64`. It
 does not publish a release or sign the executables.

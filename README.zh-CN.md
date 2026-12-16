@@ -4,7 +4,7 @@
 
 ## 0.5.0 下载与快速开始
 
-有私有发布访问权限的用户可下载：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
+下载最新版本：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
 
 后台监控需要每次运行单独的状态 JSON。 Windows 本机监控请使用固定本地磁盘上自己拥有的文件，路径不得包含重解析点。Windows 安装包支持监控本机任务；命令行使用需安装 `packaging/windows/requirements.txt` 中的依赖。
 

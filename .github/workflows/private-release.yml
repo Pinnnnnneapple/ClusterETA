@@ -1,4 +1,4 @@
-name: Private release builds
+name: Release builds
 on:
   push:
     tags: ['v*']
@@ -10,7 +10,7 @@ env:
   PYTHONUTF8: '1'
 jobs:
   guard:
-    if: ${{ github.event.repository.private && github.event.repository.visibility == 'private' }}
+    if: ${{ github.repository == 'Pinnnnnneapple/ClusterETA' && github.repository_id == '1498660450' && github.event.repository.fork == false }}
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@11bd71901bbe5b1630ceea73d27597364c9af683
@@ -77,7 +77,7 @@ jobs:
           if-no-files-found: error
           include-hidden-files: true
   publish:
-    if: ${{ github.event_name == 'push' && github.event.repository.private && github.event.repository.visibility == 'private' }}
+    if: ${{ github.event_name == 'push' && github.repository == 'Pinnnnnneapple/ClusterETA' && github.repository_id == '1498660450' && github.event.repository.fork == false }}
     needs: [guard, mac, windows]
     runs-on: ubuntu-latest
     concurrency:
@@ -96,6 +96,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           GH_REPO: ${{ github.repository }}
           TAG: ${{ github.ref_name }}
+          EVENT_VISIBILITY: ${{ github.event.repository.visibility }}
         shell: bash
         run: |
           set -euo pipefail
@@ -111,7 +112,8 @@ jobs:
           macOS 14 及以上；应用使用临时签名，可能需要在隐私与安全中允许打开。
           Windows 10/11 x64。实时监控需要集群 SSH 登录。
           NOTES
-          test "$(gh api "repos/$GH_REPO" --jq .visibility)" = private
+          repo_info=$(gh api "repos/$GH_REPO" --jq '[.id, .visibility, .fork] | @tsv')
+          test "$repo_info" = "$(printf '1498660450\t%s\tfalse' "$EVENT_VISIBILITY")"
           if gh release view "$TAG" >/dev/null 2>&1; then echo 'Release already exists' >&2; exit 1; fi
           gh release create "$TAG" --verify-tag --draft --title "ClusterETA $TAG" --notes-file notes.txt ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip SHA256SUMS.txt
           mkdir ../verify
@@ -120,6 +122,7 @@ jobs:
           cd ../verify
           test "$(find . -maxdepth 1 -type f | wc -l)" -eq 4
           sha256sum -c SHA256SUMS.txt
-          test "$(gh api "repos/$GH_REPO" --jq .visibility)" = private
+          repo_info=$(gh api "repos/$GH_REPO" --jq '[.id, .visibility, .fork] | @tsv')
+          test "$repo_info" = "$(printf '1498660450\t%s\tfalse' "$EVENT_VISIBILITY")"
           test "$(gh api "repos/$GH_REPO/commits/$TAG" --jq .sha)" = "$GITHUB_SHA"
           gh release edit "$TAG" --draft=false --latest
