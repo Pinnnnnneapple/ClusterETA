@@ -173,12 +173,14 @@ class BackgroundTests(unittest.TestCase):
                               stdin=subprocess.PIPE, stdout=subprocess.PIPE) as proc:
             try:
                 self.assertEqual(proc.stdout.readline(), b"ready\n")
-                stamp = time.time()
-                # Include the receipt's ordinary whole-second start precision.
-                start = instant(int(stamp))
-                self.record.update(pid=proc.pid, started_utc=start, updated_utc=instant(stamp))
+                # Model a whole-second receipt written after the worker's first full
+                # clock tick, without waiting for either the clock tick or second boundary.
+                stamp = int(time.time()) + 1
+                start = instant(stamp)
+                self.record.update(pid=proc.pid, started_utc=start, updated_utc=start)
                 spec["expected"] = dict(spec["expected"], started_utc=start)
                 self.file.write_text(json.dumps(self.record), encoding="utf-8")
+                os.utime(self.file, (stamp + 0.5, stamp + 0.5))
                 row, = sources.background_rows({"backgroundTasks": [spec]})
                 self.assertEqual(row["state"], "running")
                 for mismatch in (["--month", "2030100"], ["--month", "--resume"]):
@@ -188,6 +190,31 @@ class BackgroundTests(unittest.TestCase):
             finally:
                 proc.stdin.close()
                 proc.wait(timeout=5)
+
+    def test_linux_worker_birth_in_the_receipt_tick_is_unverified(self):
+        proc_root = self.file.parent / "proc"
+        proc = proc_root / str(self.record["pid"])
+        proc.mkdir(parents=True)
+        (proc / "stat").write_bytes(b"142 (sample worker) S " + b"0 " * 18 + b"1200\n")
+        (proc / "cmdline").write_bytes(b"\0".join((
+            b"python3", b"stage/sample_stage.py", b"--month", b"203010", b"",
+        )))
+        stamp = self.now - 1
+        self.spec["expected"]["started_utc"] = instant(stamp)
+        self.write_status(started_utc=instant(stamp), updated_utc=instant(stamp))
+
+        # At 100 ticks per second, tick 1200 starts at stamp and ends 0.01 s later.
+        with patch.object(sources.sys, "platform", "linux"), patch.object(
+                sources, "Path", side_effect=lambda value: proc_root if value == "/proc" else Path(value)), patch.object(
+                sources.os, "sysconf", return_value=100), patch.object(
+                sources.time, "CLOCK_BOOTTIME", 7, create=True), patch.object(
+                sources.time, "clock_gettime", return_value=13, create=True), patch.object(
+                sources.time, "time", return_value=self.now):
+            for delay, state in ((0.005, "unknown"), (0.02, "running")):
+                with self.subTest(delay=delay):
+                    os.utime(self.file, (stamp + delay, stamp + delay))
+                    row, = sources.background_rows({"backgroundTasks": [self.spec]})
+                    self.assertEqual(row["state"], state)
 
     def test_wrapper_or_option_value_is_not_the_worker(self):
         for argv in ([b"screen", b"python3", b"stage/sample_stage.py", b"--month", b"203010"],
