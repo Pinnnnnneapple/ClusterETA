@@ -5,6 +5,8 @@ import os
 import re
 from pathlib import Path
 
+from probe import log_rule_error
+
 
 SCHEDULERS = frozenset({"lsf", "pbs", "slurm"})
 PLUGINS = frozenset({"wrf", "progress", "campaigns", "cycles"})
@@ -62,8 +64,20 @@ def _local_path(value, directory, where):
     return str(path)
 
 
+def validate_log_rule(rule):
+    """Validate the optional per-host application log rule."""
+    error = log_rule_error(rule)
+    if error:
+        raise ConfigError("logRule " + error)
+
+
 def _validate_remote_sources(host, where):
     _string_map(host.get("wrf", {}), f"{where}.wrf")
+    if "logRule" in host:
+        try:
+            validate_log_rule(host["logRule"])
+        except ConfigError as exc:
+            raise ConfigError(f"{where}.{exc}") from None
     for campaign, field in _records(host.get("campaigns", []), f"{where}.campaigns"):
         for key in ("name", "path"):
             _text(campaign, key, field)

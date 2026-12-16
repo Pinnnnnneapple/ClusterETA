@@ -1,10 +1,16 @@
-# HPC Monitor
+# ClusterETA
 
 [简体中文](README.zh-CN.md) · [Progress adapters](docs/ADAPTERS.md) · [Optional AI clients](docs/AI.md)
 
-HPC Monitor shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
+ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.3 development preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. The Windows client path is experimental. No Windows installer is included.
+**0.4 development preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. The Windows client path is experimental. No Windows installer is included.
+
+## First launch on Mac
+
+Enter a working OpenSSH alias or a target such as `student@login.example.edu`. Choose **Test & Save**. ClusterETA checks for a scheduler and reads the queue before saving, even if the queue is empty. When several queue commands coexist, the app checks companion tools. If the result is ambiguous, select the scheduler under advanced options. You can also start the offline demo without entering a host.
+
+Use your existing SSH setup for keys or jump hosts. Verify the host key before connecting. No password is stored. Upgrading from HPC Monitor preserves the original settings and history. Quit the previous app before starting this one to avoid duplicate polling.
 
 ## Try it offline
 
@@ -21,10 +27,10 @@ On macOS 14 or later with Xcode command line tools installed, build and launch a
 
 ```sh
 ./build.sh
-open -n ".build/HPC Monitor.app" --args --demo
+open -n ".build/ClusterETA.app" --args --demo
 ```
 
-## Connect your first cluster
+## Command-line setup
 
 Use a trusted SSH alias. Verify its host key and noninteractive login outside the app. Check site policy before polling a login node. The remote host needs Python 3.6+ and the scheduler client on its noninteractive PATH.
 
@@ -39,7 +45,7 @@ python3 -B hpcmon.py status 12345 --host Lab
 - Replace the example alias, scheduler and job ID with your own. Supported schedulers are Slurm, LSF and PBS. Site-specific command variants and accounting permissions affect coverage.
 - Only `refresh` in the example opens SSH. It performs one collection. The local views read the last snapshot and mark old data stale after 30 minutes. JSON output contains raw observations and the snapshot timestamp. Check freshness before using it.
 - `init` creates the first config and refuses to overwrite an existing file. Extend the hosts list using [example.json](example.json). Set `HPC_DATA` to select an alternate private directory. The default is `~/Projects/HPCMonitorData`. Existing configurations and history stay in place.
-- For live macOS monitoring, open the app without `--demo`. It refreshes every ten minutes while running. Use the menu bar to open details, toggle the desktop panel, or quit. Build output is ad hoc signed for local use.
+- For live macOS monitoring, open the app without `--demo`. By default it refreshes every ten minutes while running. Use the menu bar to open details, toggle the desktop panel, or quit. Build output is ad hoc signed for local use.
 - To uninstall, quit the app and remove the locally built bundle. The data directory is separate. Keep it if you need your settings or history.
 
 ## Understanding predictions

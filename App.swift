@@ -3,6 +3,60 @@ import CoreGraphics
 import SwiftUI
 import UserNotifications
 
+private let demoLaunch = ProcessInfo.processInfo.arguments.contains("--demo")
+private let fixturePath = ProcessInfo.processInfo.environment["HPC_FIXTURE"]
+
+private var languagePreference: String {
+    if demoLaunch || fixturePath != nil { return "auto" }
+    return UserDefaults.standard.string(forKey: "UILanguage") ?? "auto"
+}
+
+func tr(_ zh: String, _ en: String) -> String {
+    switch languagePreference {
+    case "zh": return zh
+    case "en": return en
+    default: return Locale.preferredLanguages.first?.hasPrefix("zh") == true ? zh : en
+    }
+}
+
+// Translate built-in diagnostics only. Display operator-provided names unchanged.
+private let diagnostics = [
+    "连接超时":"Connection timed out", "SSH 连接失败":"SSH connection failed",
+    "找不到 SSH 客户端":"SSH client not found", "采集失败":"Collection failed",
+    "简报读取失败":"Summary unavailable", "项目简报":"Project summary",
+    "进度记录的时间或数值不一致":"Inconsistent progress timestamps or values",
+    "进度记录缺少时间":"Missing progress timestamp", "进度记录晚于当前时间":"Progress timestamp is in the future",
+    "进度记录已过期":"Stale progress", "无法核实检查点":"Checkpoint unavailable",
+    "检查点估算，未验收":"Checkpoint estimate, pending verification", "轮次记录待核实":"Cycle receipts unverified",
+    "最近一轮耗时异常，待核实":"Last cycle unusually slow", "本轮耗时超过近期中位数，等待新记录":"Cycle taking longer than usual. Waiting for an update.",
+    "可能超时":"May time out", "预计耗时超过申请时限":"Forecast exceeds the time limit",
+    "未检测到新进度":"No new progress"
+]
+private let diagnosticFormats = [
+    ("^上次更新 (.+)$","Last update $1"), ("^已发布 ([0-9/]+) 轮$","Published $1 cycles"),
+    ("^近 ([0-9]+) 轮中位耗时 ([0-9.]+) 分钟$","Median of last $1 cycles: $2 min"),
+    ("^第 ([0-9/]+) 代$","Generation $1"), ("^范围 ([0-9–]+) 分钟$","Range $1 min"),
+    ("^已连续 ([0-9]+) 分钟观察到进度未变$","No progress for $1 min"),
+    ("^按 ([0-9]+) 次同类成功记录估计$","Based on $1 comparable runs")
+]
+private func translatedNote(_ message: String) -> String {
+    guard tr("zh","en") == "en" else { return message }
+    return message.replacingOccurrences(of: "。", with: " · ").components(separatedBy: " · ").map { part in
+        if let fixed = diagnostics[part] { return fixed }
+        if part.unicodeScalars.allSatisfy({ $0.isASCII }) { return part }
+        return diagnosticFormats.reduce(part) { value, rule in
+            value.replacingOccurrences(of: rule.0, with: rule.1, options: .regularExpression)
+        }
+    }.joined(separator: " · ")
+}
+
+private func translatedError(_ message: String) -> String {
+    guard let separator = message.range(of: " · ", options: .backwards) else {
+        return translatedNote(message)
+    }
+    return String(message[..<separator.upperBound]) + translatedNote(String(message[separator.upperBound...]))
+}
+
 enum JobState: String, CaseIterable {
     case running, queued, failed, completed, stalled, unknown, stale, paused, resolved
 
@@ -12,15 +66,15 @@ enum JobState: String, CaseIterable {
 
     var label: String {
         switch self {
-        case .running: "运行中"
-        case .queued: "排队中"
-        case .failed: "失败"
-        case .completed: "已完成"
-        case .stalled: "停滞"
-        case .unknown: "未知"
-        case .stale: "状态过期"
-        case .paused: "已暂停"
-        case .resolved: "已解决"
+        case .running: tr("运行中", "Running")
+        case .queued: tr("排队中", "Queued")
+        case .failed: tr("失败", "Failed")
+        case .completed: tr("已完成", "Completed")
+        case .stalled: tr("停滞", "Stalled")
+        case .unknown: tr("未知", "Unknown")
+        case .stale: tr("状态过期", "Stale")
+        case .paused: tr("已暂停", "Paused")
+        case .resolved: tr("已解决", "Resolved")
         }
     }
 
@@ -118,11 +172,11 @@ enum CollectorError: LocalizedError {
 
     var errorDescription: String? {
         switch self {
-        case .resourceMissing: "应用包里缺少 collect.py。"
-        case let .failed(code): "采集程序退出（代码 \(code)）。"
-        case .invalidSnapshot: "采集结果无法读取。"
-        case .fixtureUnreadable: "无法读取离线测试数据。"
-        case .demoUnreadable: "无法读取应用包里的演示数据。"
+        case .resourceMissing: tr("应用包里缺少 collect.py。", "The app bundle is missing collect.py.")
+        case let .failed(code): tr("采集程序退出（代码 \(code)）。", "The collector exited with code \(code).")
+        case .invalidSnapshot: tr("采集结果无法读取。", "The collected data could not be read.")
+        case .fixtureUnreadable: tr("无法读取离线测试数据。", "The offline test data could not be read.")
+        case .demoUnreadable: tr("无法读取应用包里的演示数据。", "The bundled demo data could not be read.")
         }
     }
 }
@@ -138,11 +192,10 @@ enum Collector {
     }
 
     static func read() async throws -> Snapshot {
-        let fixture = ProcessInfo.processInfo.environment["HPC_FIXTURE"]
         let script = Bundle.main.url(forResource: "collect", withExtension: "py")
         return try await Task.detached(priority: .utility) {
             let data: Data
-            if let fixture {
+            if let fixture = fixturePath {
                 do {
                     data = try Data(contentsOf: URL(fileURLWithPath: fixture))
                 } catch {
@@ -179,11 +232,11 @@ final class Monitor: ObservableObject {
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var collecting = false
     @Published private(set) var refreshError: String?
+    @Published private(set) var interfaceLanguage = languagePreference
     @Published var desktopVisible = false
 
     private var observedStates: [[String]: JobState] = [:]
     private var alertedTimeouts: Set<[String]> = []
-    private let fixture = ProcessInfo.processInfo.environment["HPC_FIXTURE"] != nil
     let isDemo: Bool
     var didChange: (() -> Void)?
 
@@ -191,15 +244,29 @@ final class Monitor: ObservableObject {
         self.isDemo = isDemo
     }
 
-    var offersDemo: Bool {
-        guard !isDemo, !fixture else { return false }
+    var isOffline: Bool { isDemo || fixturePath != nil }
+
+    func updateInterfaceLanguage() {
+        let language = languagePreference
+        guard interfaceLanguage != language else { return }
+        interfaceLanguage = language
+        didChange?()
+    }
+
+    var requiresSetup: Bool {
+        guard !isOffline else { return false }
         let files = FileManager.default
-        let data = ProcessInfo.processInfo.environment["HPC_DATA"].map { URL(fileURLWithPath: $0, isDirectory: true) }
-            ?? files.homeDirectoryForCurrentUser.appendingPathComponent("Projects/HPCMonitorData", isDirectory: true)
+        let data: URL
+        if let override = ProcessInfo.processInfo.environment["HPC_DATA"] {
+            guard !override.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return true }
+            data = URL(fileURLWithPath: (override as NSString).expandingTildeInPath, isDirectory: true)
+        } else {
+            data = files.homeDirectoryForCurrentUser.appendingPathComponent("Projects/HPCMonitorData", isDirectory: true)
+        }
         return !files.fileExists(atPath: data.appendingPathComponent("config.json").path)
     }
 
-    var errors: [String] { (refreshError.map { [$0] } ?? []) + (snapshot?.errors ?? []) }
+    var errors: [String] { (refreshError.map { [$0] } ?? []) + (snapshot?.errors ?? []).map(translatedError) }
     var updateDate: Date? { snapshot.map { Date(timeIntervalSince1970: $0.updated) } }
 
     var jobs: [Job] {
@@ -227,7 +294,7 @@ final class Monitor: ObservableObject {
     }
 
     func refresh() {
-        guard !collecting else { return }
+        guard !collecting, !requiresSetup else { return }
         collecting = true
         didChange?()
         Task {
@@ -251,7 +318,7 @@ final class Monitor: ObservableObject {
                     let rows = previous.jobs.map { job in
                         Job(host: job.host, id: job.id, name: job.name, state: "stale",
                             progress: job.progress, eta: nil, elapsed: job.elapsed,
-                            note: "刷新失败 · 上次记录", group: job.group,
+                            note: tr("刷新失败 · 上次记录", "Refresh failed · Last known data"), group: job.group,
                             project: job.project, purpose: job.purpose,
                             resolvedBy: job.resolvedBy, retryOf: job.retryOf)
                     }
@@ -262,30 +329,34 @@ final class Monitor: ObservableObject {
     }
 
     private func observeTransitions(_ jobs: [Job]) {
+        guard !isOffline else { return }
+        let notificationsEnabled = UserDefaults.standard.bool(forKey: "NotifyJobs")
         var notices: [(job: Job, label: String)] = []
         for job in jobs where !job.isSummary {
             let status = job.status
             guard status != .stale && status != .unknown else { continue }
             let previous = observedStates.updateValue(status, forKey: job.key)
+            guard notificationsEnabled else { continue }
             if let previous, previous != status, status.isAlert || status == .completed {
                 notices.append((job, status.label))
             } else if status == .running, job.note?.contains("可能超时") == true,
                       alertedTimeouts.insert(job.key).inserted {
-                notices.append((job, "可能超时"))
+                notices.append((job, tr("可能超时", "May time out")))
             }
         }
-        guard !fixture, !notices.isEmpty else { return }
+        guard !notices.isEmpty else { return }
         let center = UNUserNotificationCenter.current()
         if notices.count > 3 {
             let content = UNMutableNotificationContent()
-            content.title = "HPC 任务状态更新"
-            content.body = notices.prefix(3).map { "\($0.job.title) · \($0.label)" }.joined(separator: "，")
-                + "，另有 \(notices.count - 3) 项。"
+            content.title = tr("集群任务状态更新", "Cluster job updates")
+            content.body = notices.prefix(3).map { "\($0.job.title) · \($0.label)" }
+                .joined(separator: tr("，", ", "))
+                + tr("，另有 \(notices.count - 3) 项。", ", and \(notices.count - 3) more.")
             center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         } else {
             for (job, label) in notices {
                 let content = UNMutableNotificationContent()
-                content.title = "HPC 任务\(label)"
+                content.title = tr("集群任务 · \(label)", "Cluster job · \(label)")
                 content.body = "\(job.title) · \(job.location)"
                 center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
             }
@@ -304,11 +375,11 @@ enum Palette {
 func duration(_ seconds: Double) -> String {
     guard seconds.isFinite, seconds >= 0, seconds < 1_000_000_000 else { return "—" }
     let minutes = Int(seconds / 60)
-    if minutes == 0 { return "<1 分钟" }
+    if minutes == 0 { return tr("<1 分钟", "<1 min") }
     let hours = minutes / 60
-    if hours >= 48 { return "\(hours / 24) 天 \(hours % 24) 小时" }
-    if hours > 0 { return "\(hours) 小时 \(minutes % 60) 分钟" }
-    return "\(minutes) 分钟"
+    if hours >= 48 { return tr("\(hours / 24) 天 \(hours % 24) 小时", "\(hours / 24)d \(hours % 24)h") }
+    if hours > 0 { return tr("\(hours) 小时 \(minutes % 60) 分钟", "\(hours)h \(minutes % 60)m") }
+    return tr("\(minutes) 分钟", "\(minutes)m")
 }
 
 struct Mark: View {
@@ -365,16 +436,16 @@ struct UpdateLabel: View {
         HStack(spacing: 5) {
             if monitor.collecting {
                 ProgressView().controlSize(.mini)
-                Text(monitor.isDemo ? "正在加载演示数据…" : "正在采集…")
+                Text(monitor.isDemo ? tr("正在加载演示数据…", "Loading demo data…") : tr("正在采集…", "Collecting…"))
             } else if let date = monitor.updateDate {
                 Image(systemName: "clock")
                     .accessibilityHidden(true)
                 let time = date.formatted(date: includesDate ? .abbreviated : .omitted, time: .shortened)
-                Text(monitor.isDemo ? "演示加载于 \(time)" : "采集于 \(time)")
+                Text(monitor.isDemo ? tr("演示加载于 \(time)", "Demo loaded at \(time)") : tr("采集于 \(time)", "Updated at \(time)"))
             } else if monitor.isDemo {
-                Text(monitor.errors.isEmpty ? "等待加载演示数据" : "演示数据加载失败")
+                Text(monitor.errors.isEmpty ? tr("等待加载演示数据", "Waiting for demo data") : tr("演示数据加载失败", "Could not load demo data"))
             } else {
-                Text(monitor.errors.isEmpty ? "等待首次采集" : "采集失败")
+                Text(monitor.errors.isEmpty ? tr("等待首次采集", "Waiting for first refresh") : tr("采集失败", "Collection failed"))
             }
         }
         .font(.caption)
@@ -385,7 +456,7 @@ struct UpdateLabel: View {
 
 struct DemoBanner: View {
     var body: some View {
-        Label("演示模式 · 模拟数据", systemImage: "play.rectangle")
+        Label(tr("演示模式 · 模拟数据", "Demo mode · Sample data"), systemImage: "play.rectangle")
             .font(.caption.weight(.semibold))
             .foregroundStyle(.primary)
             .padding(.horizontal, 8)
@@ -426,7 +497,8 @@ struct Remaining: View {
     var body: some View {
         TimelineView(.periodic(from: .now, by: 60)) { context in
             let seconds = deadline.timeIntervalSince(context.date)
-            Text(seconds > 0 ? "约 " + duration(seconds) : "待更新")
+            let remaining = duration(seconds)
+            Text(seconds > 0 ? tr("约 \(remaining)", "About \(remaining)") : tr("待更新", "Pending update"))
                 .foregroundStyle(Palette.teal).monospacedDigit().fixedSize()
         }
     }
@@ -456,13 +528,13 @@ struct JobDetailRow: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 if let id = job.resolvedBy, !id.isEmpty {
-                    relation("成功补跑", id: id)
+                    relation(tr("成功补跑", "Resolved by retry"), id: id)
                 }
                 if let id = job.retryOf, !id.isEmpty {
-                    relation("补跑自", id: id)
+                    relation(tr("补跑自", "Retry of"), id: id)
                 }
                 if let note = job.note, !note.isEmpty {
-                    Text(note)
+                    Text(translatedNote(note))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .textSelection(.enabled)
@@ -484,12 +556,13 @@ struct JobDetailRow: View {
                 }
                 if let remaining = job.eta, job.status == .running {
                     Remaining(deadline: asOf.addingTimeInterval(remaining))
-                    Text("预计 " + asOf.addingTimeInterval(remaining).formatted(.dateTime.month().day().hour().minute()))
+                    let finish = asOf.addingTimeInterval(remaining).formatted(.dateTime.month().day().hour().minute())
+                    Text(tr("预计 \(finish)", "ETA \(finish)"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
                 if let elapsed = job.elapsed {
-                    Text("已运行 \(duration(elapsed))")
+                    Text(tr("已运行 \(duration(elapsed))", "Elapsed \(duration(elapsed))"))
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
@@ -524,15 +597,21 @@ struct JobDetailRow: View {
     }
 }
 
-enum Filter: String, CaseIterable, Identifiable {
-    case all = "全部"
-    case active = "运行中"
-    case queued = "排队中"
-    case attention = "需关注"
-    case completed = "已完成"
-    case resolved = "已解决"
+enum Filter: CaseIterable, Identifiable {
+    case all, active, queued, attention, completed, resolved
 
     var id: Self { self }
+
+    var label: String {
+        switch self {
+        case .all: tr("全部", "All")
+        case .active: JobState.running.label
+        case .queued: JobState.queued.label
+        case .attention: tr("需关注", "Needs attention")
+        case .completed: JobState.completed.label
+        case .resolved: JobState.resolved.label
+        }
+    }
 
     func includes(_ job: Job) -> Bool {
         switch self {
@@ -549,7 +628,8 @@ enum Filter: String, CaseIterable, Identifiable {
 struct Dashboard: View {
     @ObservedObject var monitor: Monitor
     let toggleDesktop: () -> Void
-    let openDemo: () -> Void
+    let openSettings: () -> Void
+    let refresh: () -> Void
     @State private var query = ""
     @State private var filter: Filter = .all
 
@@ -572,36 +652,42 @@ struct Dashboard: View {
                 HStack(spacing: 11) {
                     Mark()
                     VStack(alignment: .leading, spacing: 3) {
-                        Text("集群任务").font(.title2.weight(.semibold))
+                        Text(tr("集群任务", "Cluster Jobs")).font(.title2.weight(.semibold))
                         UpdateLabel(monitor: monitor, includesDate: true)
                     }
                     Spacer()
-                    Button(action: toggleDesktop) {
-                        Label(monitor.desktopVisible ? "隐藏浮窗" : "显示浮窗", systemImage: "macwindow")
+                    if !monitor.isOffline {
+                        Button(action: openSettings) {
+                            Label(tr("设置", "Settings"), systemImage: "gearshape")
+                                .labelStyle(.iconOnly)
+                        }
+                        .help(tr("设置", "Settings"))
+                        .keyboardShortcut(",", modifiers: .command)
                     }
-                    Button(action: monitor.refresh) {
-                        Label("刷新", systemImage: "arrow.clockwise")
+                    Button(action: toggleDesktop) {
+                        Label(monitor.desktopVisible ? tr("隐藏浮窗", "Hide Panel") : tr("显示浮窗", "Show Panel"), systemImage: "macwindow")
+                    }
+                    Button(action: refresh) {
+                        Label(tr("刷新", "Refresh"), systemImage: "arrow.clockwise")
                     }
                     .keyboardShortcut("r", modifiers: .command)
                     .disabled(monitor.collecting)
                 }
                 if monitor.isDemo {
                     DemoBanner()
-                } else if monitor.offersDemo {
-                    Button("查看演示", action: openDemo)
                 }
                 HStack(spacing: 8) {
-                    MetricCard(value: monitor.count { $0 == .running }, label: "运行中", symbol: "bolt", color: Palette.teal)
-                    MetricCard(value: monitor.count { $0 == .queued }, label: "排队中", symbol: "clock", color: .blue)
-                    MetricCard(value: monitor.attentionCount, label: "需关注", symbol: "exclamationmark.circle", color: .orange)
-                    MetricCard(value: monitor.count { $0 == .completed }, label: "已完成", symbol: "checkmark.circle", color: .green)
+                    MetricCard(value: monitor.count { $0 == .running }, label: JobState.running.label, symbol: "bolt", color: Palette.teal)
+                    MetricCard(value: monitor.count { $0 == .queued }, label: JobState.queued.label, symbol: "clock", color: .blue)
+                    MetricCard(value: monitor.attentionCount, label: Filter.attention.label, symbol: "exclamationmark.circle", color: .orange)
+                    MetricCard(value: monitor.count { $0 == .completed }, label: JobState.completed.label, symbol: "checkmark.circle", color: .green)
                 }
                 HStack(spacing: 10) {
                     HStack(spacing: 6) {
                         Image(systemName: "magnifyingglass")
                             .foregroundStyle(.secondary)
                             .accessibilityHidden(true)
-                        TextField("搜索项目、用途、任务名或编号", text: $query)
+                        TextField(tr("搜索项目、用途、任务名或编号", "Search jobs by project, purpose, name, or ID"), text: $query)
                             .textFieldStyle(.plain)
                         if !query.isEmpty {
                             Button {
@@ -611,7 +697,7 @@ struct Dashboard: View {
                             }
                             .buttonStyle(.plain)
                             .foregroundStyle(.secondary)
-                            .accessibilityLabel("清除搜索")
+                            .accessibilityLabel(tr("清除搜索", "Clear search"))
                         }
                     }
                     .padding(7)
@@ -619,8 +705,8 @@ struct Dashboard: View {
                     .overlay {
                         RoundedRectangle(cornerRadius: 7).strokeBorder(Palette.line)
                     }
-                    Picker("状态", selection: $filter) {
-                        ForEach(Filter.allCases) { Text($0.rawValue).tag($0) }
+                    Picker(tr("状态", "Status"), selection: $filter) {
+                        ForEach(Filter.allCases) { Text($0.label).tag($0) }
                     }
                     .labelsHidden()
                     .fixedSize()
@@ -632,7 +718,7 @@ struct Dashboard: View {
                 VStack(alignment: .leading, spacing: 9) {
                     if !monitor.errors.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
-                            Label("采集异常", systemImage: "exclamationmark.triangle.fill")
+                            Label(tr("采集异常", "Collection errors"), systemImage: "exclamationmark.triangle.fill")
                                 .font(.callout.weight(.semibold))
                             ForEach(Array(monitor.errors.enumerated()), id: \.offset) { _, error in
                                 Text(error)
@@ -668,14 +754,15 @@ struct Dashboard: View {
         .background(Palette.canvas)
         .frame(minWidth: 570, minHeight: 390)
         .tint(Palette.teal)
+        .id(monitor.interfaceLanguage)
     }
 
     private var emptyMessage: String {
-        if !query.isEmpty || filter != .all { return "没有符合条件的任务" }
-        if monitor.isDemo { return monitor.collecting ? "正在加载演示数据…" : "暂无演示任务" }
-        if monitor.collecting { return "正在采集任务状态…" }
-        if monitor.snapshot == nil, !monitor.errors.isEmpty { return "暂无成功采集的任务记录" }
-        return "暂无任务"
+        if !query.isEmpty || filter != .all { return tr("没有符合条件的任务", "No matching jobs") }
+        if monitor.isDemo { return monitor.collecting ? tr("正在加载演示数据…", "Loading demo data…") : tr("暂无演示任务", "No demo jobs") }
+        if monitor.collecting { return tr("正在采集任务状态…", "Collecting job status…") }
+        if monitor.snapshot == nil, !monitor.errors.isEmpty { return tr("暂无成功采集的任务记录", "No jobs collected yet") }
+        return tr("暂无任务", "No jobs")
     }
 }
 
@@ -699,7 +786,7 @@ struct CompactJob: View {
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
                         .fixedSize()
-                        .accessibilityLabel("进度 \(progress.formatted(.percent))")
+                        .accessibilityLabel(tr("进度 \(progress.formatted(.percent))", "Progress \(progress.formatted(.percent))"))
                 } else {
                     Text(job.status.label)
                         .foregroundStyle(.secondary)
@@ -719,62 +806,79 @@ struct MenuView: View {
     @ObservedObject var monitor: Monitor
     let openDashboard: () -> Void
     let toggleDesktop: () -> Void
-    let openDemo: () -> Void
+    let openSettings: () -> Void
+    let refresh: () -> Void
     let quit: () -> Void
 
     var body: some View {
         let jobs = monitor.compactJobs.prefix(5)
+        let needsSetup = monitor.requiresSetup
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 Mark(size: 32)
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("集群任务").font(.headline)
-                    UpdateLabel(monitor: monitor)
+                    Text(tr("集群任务", "Cluster Jobs")).font(.headline)
+                    if needsSetup {
+                        Text(tr("等待设置", "Setup required"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        UpdateLabel(monitor: monitor)
+                    }
                 }
                 Spacer()
-                Button(action: monitor.refresh) {
-                    Image(systemName: "arrow.clockwise").frame(width: 17, height: 17)
+                if !needsSetup {
+                    Button(action: refresh) {
+                        Image(systemName: "arrow.clockwise").frame(width: 17, height: 17)
+                    }
+                    .help(tr("立即刷新", "Refresh now"))
+                    .accessibilityLabel(tr("立即刷新", "Refresh now"))
+                    .disabled(monitor.collecting)
                 }
-                .help("立即刷新")
-                .accessibilityLabel("立即刷新")
-                .disabled(monitor.collecting)
             }
-            if monitor.isDemo {
-                DemoBanner()
-            } else if monitor.offersDemo {
-                Button("查看演示", action: openDemo)
-            }
-            HStack(spacing: 10) {
-                countLabel("运行", monitor.count { $0 == .running }, Palette.teal)
-                countLabel("排队", monitor.count { $0 == .queued }, .blue)
-                countLabel("需关注", monitor.attentionCount, .orange)
-            }
-            if !monitor.errors.isEmpty {
-                Label("采集异常 · \(monitor.errors.count) 条", systemImage: "exclamationmark.triangle")
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                    .help(monitor.errors.joined(separator: "\n"))
-            }
-            if !jobs.isEmpty {
-                Divider()
-                VStack(spacing: 8) {
-                    ForEach(jobs, id: \.key) { job in
-                        CompactJob(asOf: monitor.updateDate ?? Date(), job: job)
+            if !needsSetup {
+                if monitor.isDemo {
+                    DemoBanner()
+                }
+                HStack(spacing: 10) {
+                    countLabel(tr("运行", "Running"), monitor.count { $0 == .running }, Palette.teal)
+                    countLabel(tr("排队", "Queued"), monitor.count { $0 == .queued }, .blue)
+                    countLabel(Filter.attention.label, monitor.attentionCount, .orange)
+                }
+                if !monitor.errors.isEmpty {
+                    Label(tr("采集异常 · \(monitor.errors.count) 条", "Collection errors · \(monitor.errors.count)"), systemImage: "exclamationmark.triangle")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .help(monitor.errors.joined(separator: "\n"))
+                }
+                if !jobs.isEmpty {
+                    Divider()
+                    VStack(spacing: 8) {
+                        ForEach(jobs, id: \.key) { job in
+                            CompactJob(asOf: monitor.updateDate ?? Date(), job: job)
+                        }
                     }
                 }
             }
             Divider()
             HStack(spacing: 6) {
-                Button("查看详情", action: openDashboard)
-                    .keyboardShortcut(.defaultAction)
-                Button(monitor.desktopVisible ? "隐藏浮窗" : "显示浮窗", action: toggleDesktop)
+                if !needsSetup {
+                    Button(tr("查看详情", "Details"), action: openDashboard)
+                        .keyboardShortcut(.defaultAction)
+                    Button(monitor.desktopVisible ? tr("隐藏浮窗", "Hide Panel") : tr("显示浮窗", "Show Panel"), action: toggleDesktop)
+                }
+                if !monitor.isOffline {
+                    Button(tr("设置", "Settings"), action: openSettings)
+                        .keyboardShortcut(",", modifiers: .command)
+                }
                 Spacer(minLength: 0)
-                Button("退出", action: quit)
+                Button(tr("退出", "Quit"), action: quit)
             }
         }
         .frame(width: 320, alignment: .leading)
         .padding(12)
         .tint(Palette.teal)
+        .id(monitor.interfaceLanguage)
     }
 
     private func countLabel(_ label: String, _ value: Int, _ color: Color) -> some View {
@@ -802,18 +906,18 @@ struct DesktopView: View {
         VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 7) {
                 Mark(size: 24)
-                Text("集群任务").font(.callout.weight(.semibold))
+                Text(tr("集群任务", "Cluster Jobs")).font(.callout.weight(.semibold))
                 Spacer()
                 Button(action: openDashboard) {
                     Image(systemName: "arrow.up.right.square")
                 }
-                .help("查看详情")
-                .accessibilityLabel("查看详情")
+                .help(tr("查看详情", "Details"))
+                .accessibilityLabel(tr("查看详情", "Details"))
                 Button(action: hide) {
                     Image(systemName: "xmark")
                 }
-                .help("隐藏浮窗")
-                .accessibilityLabel("隐藏浮窗")
+                .help(tr("隐藏浮窗", "Hide Panel"))
+                .accessibilityLabel(tr("隐藏浮窗", "Hide Panel"))
             }
             .buttonStyle(.borderless)
             if monitor.isDemo {
@@ -823,9 +927,10 @@ struct DesktopView: View {
                 Text(monitor.count { $0 == .running }.formatted())
                     .font(.system(size: 26, weight: .semibold, design: .rounded))
                     .foregroundStyle(Palette.teal)
-                Text("运行中").font(.caption)
+                Text(JobState.running.label).font(.caption)
                 Spacer()
-                Text("\(monitor.count { $0 == .queued }) 排队")
+                let queued = monitor.count { $0 == .queued }
+                Text(tr("\(queued) 排队", "\(queued) queued"))
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }
@@ -837,8 +942,8 @@ struct DesktopView: View {
                 }
                 if featuredJobs.isEmpty {
                     Text(monitor.collecting
-                         ? (monitor.isDemo ? "正在加载演示数据…" : "正在采集…")
-                         : "暂无进行中的任务")
+                         ? (monitor.isDemo ? tr("正在加载演示数据…", "Loading demo data…") : tr("正在采集…", "Collecting…"))
+                         : tr("暂无进行中的任务", "No active jobs"))
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .frame(maxWidth: .infinity, alignment: .leading)
@@ -853,7 +958,7 @@ struct DesktopView: View {
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .help(monitor.errors.joined(separator: "\n"))
-                        .accessibilityLabel("采集异常")
+                        .accessibilityLabel(tr("采集异常", "Collection errors"))
                 }
             }
         }
@@ -865,6 +970,7 @@ struct DesktopView: View {
         .overlay {
             RoundedRectangle(cornerRadius: 14).strokeBorder(Palette.line)
         }
+        .id(monitor.interfaceLanguage)
     }
 }
 
@@ -876,39 +982,76 @@ final class DesktopHostingView: NSHostingView<DesktopView> {
 
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
-    private let monitor = Monitor(isDemo: ProcessInfo.processInfo.arguments.contains("--demo"))
+    private let monitor = Monitor(isDemo: demoLaunch)
     private let popover = NSPopover()
     private var statusItem: NSStatusItem?
     private var dashboard: NSWindow?
     private var desktopPanel: NSPanel?
+    private var settingsWindow: NSWindow?
     private var timer: Timer?
-    private let defaults = UserDefaults.standard
+    private var requestedNotifications = false
+    private var defaults: UserDefaults { .standard }
     private let desktopKey = "HPCDesktopVisible"
     private let launchKey = "HPCDidOpenDashboard"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         monitor.didChange = { [weak self] in self?.updateMenuIcon() }
         setupMenu()
-        if monitor.isDemo {
+        if monitor.isOffline {
             setDesktopVisible(true)
             monitor.refresh()
             openDashboard()
             return
         }
-        defaults.register(defaults: [desktopKey: true])
-        setDesktopVisible(defaults.bool(forKey: desktopKey))
+        defaults.register(defaults: [desktopKey: true, "RefreshMinutes": 10, "NotifyJobs": true])
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(setupPreferencesChanged),
+            name: Notification.Name("ClusterETASetupPreferencesChanged"),
+            object: nil
+        )
+        if monitor.requiresSetup {
+            openSettings()
+            return
+        }
+        startLiveMonitoring()
         if !defaults.bool(forKey: launchKey) {
             openDashboard()
             defaults.set(true, forKey: launchKey)
         }
-        if ProcessInfo.processInfo.environment["HPC_FIXTURE"] == nil {
+    }
+
+    private func startLiveMonitoring() {
+        guard !monitor.isOffline, !monitor.requiresSetup else { return }
+        updateInterfaceLanguage()
+        setDesktopVisible(defaults.bool(forKey: desktopKey))
+        applyLivePreferences()
+        monitor.refresh()
+    }
+
+    @objc private func setupPreferencesChanged(_ notification: Notification) {
+        updateInterfaceLanguage()
+        if timer != nil { applyLivePreferences() }
+    }
+
+    private func updateInterfaceLanguage() {
+        monitor.updateInterfaceLanguage()
+        desktopPanel?.title = tr("集群任务浮窗", "Cluster Jobs Panel")
+        settingsWindow?.title = settingsTitle
+    }
+
+    private func applyLivePreferences() {
+        guard !monitor.isOffline, !monitor.requiresSetup else { return }
+        if defaults.bool(forKey: "NotifyJobs"), !requestedNotifications {
+            requestedNotifications = true
             let center = UNUserNotificationCenter.current()
             center.delegate = self
             center.requestAuthorization(options: [.alert]) { _, _ in }
         }
-        monitor.refresh()
-        let timer = Timer(timeInterval: 600, repeats: true) { [weak monitor] _ in
-            Task { @MainActor in monitor?.refresh() }
+        timer?.invalidate()
+        let minutes = min(30, max(5, defaults.integer(forKey: "RefreshMinutes")))
+        let timer = Timer(timeInterval: TimeInterval(minutes * 60), repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.refresh(showSetup: false) }
         }
         RunLoop.main.add(timer, forMode: .common)
         self.timer = timer
@@ -928,7 +1071,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         willPresent notification: UNNotification,
         withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
     ) {
-        completionHandler([.banner, .list])
+        completionHandler(UserDefaults.standard.bool(forKey: "NotifyJobs") ? [.banner, .list] : [])
     }
 
     nonisolated func userNotificationCenter(
@@ -955,7 +1098,8 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             monitor: monitor,
             openDashboard: { [weak self] in self?.openDashboard() },
             toggleDesktop: { [weak self] in self?.toggleDesktop() },
-            openDemo: { [weak self] in self?.openDemo() },
+            openSettings: { [weak self] in self?.openSettings() },
+            refresh: { [weak self] in self?.refresh() },
             quit: { NSApp.terminate(nil) }
         ))
         updateMenuIcon()
@@ -967,14 +1111,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         let active = monitor.count { $0 == .running }
         let hasIssue = alerts > 0 || !monitor.errors.isEmpty
         let symbol = hasIssue ? "exclamationmark.circle" : "waveform.path.ecg"
-        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: monitor.isDemo ? "集群任务演示" : "集群任务")
+        let image = NSImage(systemSymbolName: symbol, accessibilityDescription: monitor.isDemo ? tr("集群任务演示", "Cluster Jobs Demo") : "ClusterETA")
         image?.isTemplate = true
         button.image = image
-        button.title = monitor.isDemo ? " 演示" : (active > 0 ? " \(active)" : "")
+        button.title = monitor.isDemo ? tr(" 演示", " Demo") : (active > 0 ? " \(active)" : "")
         if monitor.isDemo {
-            button.toolTip = "集群任务演示 · 模拟数据"
+            button.toolTip = tr("集群任务演示 · 模拟数据", "Cluster Jobs Demo · Sample data")
+        } else if monitor.requiresSetup {
+            button.toolTip = tr("ClusterETA · 等待设置", "ClusterETA · Setup required")
         } else {
-            button.toolTip = hasIssue ? "集群任务 · 需要关注" : "集群任务 · \(active) 项运行中"
+            button.toolTip = hasIssue ? tr("ClusterETA · 需要关注", "ClusterETA · Needs attention")
+                : tr("ClusterETA · \(active) 项运行中", "ClusterETA · \(active) running")
         }
     }
 
@@ -988,6 +1135,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func openDemo() {
+        guard !monitor.isOffline else { return }
         popover.performClose(nil)
         let configuration = NSWorkspace.OpenConfiguration()
         configuration.createsNewApplicationInstance = true
@@ -1001,7 +1149,67 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         }
     }
 
+    private func refresh(showSetup: Bool = true) {
+        if monitor.requiresSetup {
+            timer?.invalidate()
+            timer = nil
+            setDesktopVisible(false)
+            updateMenuIcon()
+            if showSetup { openSettings() }
+            return
+        }
+        monitor.refresh()
+    }
+
+    private func openSettings() {
+        guard !monitor.isOffline else { return }
+        popover.performClose(nil)
+        let window: NSWindow
+        if let settingsWindow, settingsWindow.isVisible {
+            window = settingsWindow
+        } else {
+            window = NSWindow(
+                contentRect: CGRect(x: 0, y: 0, width: 550, height: 610),
+                styleMask: [.titled, .closable, .miniaturizable, .resizable],
+                backing: .buffered,
+                defer: false
+            )
+            window.isReleasedWhenClosed = false
+            window.contentMinSize = CGSize(width: 490, height: 500)
+            window.contentView = NSHostingView(rootView: SetupView(
+                onSaved: { [weak self] in self?.settingsSaved() },
+                onDemo: { [weak self] in self?.openDemo() }
+            ))
+            window.center()
+            settingsWindow = window
+        }
+        window.title = settingsTitle
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
+    }
+
+    private var settingsTitle: String {
+        monitor.requiresSetup ? tr("设置 ClusterETA", "Set Up ClusterETA") : tr("ClusterETA 设置", "ClusterETA Settings")
+    }
+
+    private func settingsSaved() {
+        guard !monitor.requiresSetup else { return }
+        let needsDashboard = timer == nil
+        settingsWindow?.close()
+        settingsWindow = nil
+        startLiveMonitoring()
+        if needsDashboard {
+            openDashboard()
+            defaults.set(true, forKey: launchKey)
+        }
+    }
+
     private func openDashboard() {
+        if monitor.requiresSetup {
+            openSettings()
+            return
+        }
+        if !monitor.isOffline, timer == nil { startLiveMonitoring() }
         popover.performClose(nil)
         let window: NSWindow
         if let dashboard {
@@ -1013,18 +1221,20 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
                 backing: .buffered,
                 defer: false
             )
-            window.title = monitor.isDemo ? "HPC Monitor · 演示" : "HPC Monitor"
+            window.title = monitor.isDemo ? tr("ClusterETA · 演示", "ClusterETA · Demo") : "ClusterETA"
             window.isReleasedWhenClosed = false
             window.contentMinSize = CGSize(width: 570, height: 390)
             window.contentView = NSHostingView(rootView: Dashboard(
                 monitor: monitor,
                 toggleDesktop: { [weak self] in self?.toggleDesktop() },
-                openDemo: { [weak self] in self?.openDemo() }
+                openSettings: { [weak self] in self?.openSettings() },
+                refresh: { [weak self] in self?.refresh() }
             ))
             window.center()
-            let frameName = monitor.isDemo ? "HPCDemoDashboard" : "HPCDashboard"
-            window.setFrameAutosaveName(frameName)
-            window.setFrameUsingName(frameName)
+            if !monitor.isOffline {
+                window.setFrameAutosaveName("HPCDashboard")
+                window.setFrameUsingName("HPCDashboard")
+            }
             dashboard = window
         }
         NSApp.activate(ignoringOtherApps: true)
@@ -1032,12 +1242,16 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     }
 
     private func toggleDesktop() {
+        if monitor.requiresSetup {
+            openSettings()
+            return
+        }
         setDesktopVisible(!monitor.desktopVisible)
     }
 
     private func setDesktopVisible(_ show: Bool) {
         monitor.desktopVisible = show
-        if !monitor.isDemo {
+        if !monitor.isOffline, !monitor.requiresSetup {
             defaults.set(show, forKey: desktopKey)
         }
         guard show else {
@@ -1055,7 +1269,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             backing: .buffered,
             defer: false
         )
-        panel.title = monitor.isDemo ? "集群任务浮窗 · 演示" : "集群任务浮窗"
+        panel.title = monitor.isDemo ? tr("集群任务浮窗 · 演示", "Cluster Jobs Panel · Demo") : tr("集群任务浮窗", "Cluster Jobs Panel")
         panel.isOpaque = false
         panel.backgroundColor = .clear
         panel.hasShadow = true
@@ -1072,16 +1286,17 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             let frame = screen.visibleFrame
             panel.setFrameOrigin(CGPoint(x: frame.maxX - panel.frame.width - 18, y: frame.maxY - panel.frame.height - 18))
         }
-        let frameName = monitor.isDemo ? "HPCDemoDesktopPanel" : "HPCDesktopPanelV2"
-        panel.setFrameAutosaveName(frameName)
-        panel.setFrameUsingName(frameName)
+        if !monitor.isOffline {
+            panel.setFrameAutosaveName("HPCDesktopPanelV2")
+            panel.setFrameUsingName("HPCDesktopPanelV2")
+        }
         desktopPanel = panel
         panel.orderFrontRegardless()
     }
 }
 
 @main
-struct HPCMonitorApp {
+struct ClusterETAApp {
     @MainActor
     static func main() {
         let application = NSApplication.shared

@@ -58,7 +58,7 @@ def display(data, now):
 
 
 def run(args=None):
-    parser = argparse.ArgumentParser(description="HPC Monitor · local job status and forecasts")
+    parser = argparse.ArgumentParser(description="ClusterETA · local job status and forecasts")
     commands = parser.add_subparsers(dest="action", required=True)
     init = commands.add_parser("init", help="Create a first host without connecting")
     init.add_argument("--name", required=True)

@@ -20,3 +20,13 @@ For custom work, copy progress.py to the remote project and call `from progress 
 For a new scheduler, add a read-only function to probe.py and register it in SCHEDULERS. A job must have a string id, name and state. Preserve array indices. A command failure must raise ProbeError, whereas a verified empty queue returns an empty list. Return elapsed time and limits in seconds when known. Never send raw command lines, credentials, or log contents back to the local snapshot.
 
 For a new progress reader, add a function accepting rows and config to sources.py and register it in READERS. Use only the Python 3.6 standard library on the remote side. Return counters as done and total, and stamp as Unix seconds. Validate identity, ownership and freshness, bound file reads and keep unknown values absent. Mirror supported identifiers in settings.py. Test missing files, stale or corrupt input, restarts and ambiguous IDs with synthetic fixtures.
+
+## Optional log rule
+
+For a job that writes `Step 23 / 100` or `Step: 23/100`, add this field to its host configuration or use advanced settings.
+
+```json
+{"logRule":{"pattern":"train*", "file":"run.log", "marker":"Step"}}
+```
+
+The pattern matches the case-sensitive scheduler name using `*` and `?`. File is a single filename in the job's working directory. The marker is literal. Use a fresh log for each run. The last line must contain the counter. The reader cannot independently prove which run produced an old line in a reused file. A shared or uncertain directory, old file, or unrecognized format leaves progress unknown. The rule is independent of the built-in plugin list. Cycle receipts take priority, followed by explicit progress reports, WRF and then this rule.

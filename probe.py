@@ -1,4 +1,4 @@
-"""Read-only scheduler and WRF status probe. Requires Python 3.6 on the cluster."""
+"""Read-only scheduler and application progress probe for Python 3.6 and later."""
 
 import getpass
 import hashlib
@@ -6,12 +6,14 @@ import json
 import os
 import re
 import selectors
+import shutil
 import signal
 import stat
 import subprocess
 import time
 from collections import Counter
 from datetime import datetime
+from fnmatch import fnmatchcase
 
 
 COMMAND_TIMEOUT = 7
@@ -19,6 +21,7 @@ COMMAND_LIMIT = 2 * 1024 * 1024
 NAMELIST_LIMIT = 64 * 1024
 LOG_TAIL = 64 * 1024
 MAX_WRF_JOBS = 128
+MAX_LOG_JOBS = 128
 LSF_FIELDS = "jobid jobindex stat submit_time start_time run_time slots exec_cwd job_name"
 LSF_FORMAT = LSF_FIELDS + " finish_time command delimiter='|'"
 LSF_LEGACY_FORMAT = LSF_FIELDS + " delimiter='|'"
@@ -458,12 +461,12 @@ def _safe_open(path, parent=None, directory=False):
     return os.open(path, flags, dir_fd=parent)
 
 
-def _open_wrf_dir(cwd):
+def _open_work_dir(cwd):
     # Open each component relative to the previous fd so path swaps and symlinks
     # cannot redirect the reads after validation.
     elements = cwd.split("/")[1:]
     if not cwd.startswith("/") or ".." in elements or len(elements) > 64:
-        raise ValueError("unsafe WRF directory")
+        raise ValueError("unsafe working directory")
     fd = _safe_open("/", directory=True)
     try:
         for part in elements:
@@ -478,10 +481,11 @@ def _open_wrf_dir(cwd):
     return fd
 
 
-def _file_excerpt(parent, name, limit, fresh_after=None):
+def _file_excerpt(parent, name, limit, fresh_after=None, owned=False):
     with os.fdopen(_safe_open(name, parent=parent), "rb") as stream:
         before = os.fstat(stream.fileno())
-        if not stat.S_ISREG(before.st_mode) or (fresh_after is not None and before.st_nlink != 1):
+        if (not stat.S_ISREG(before.st_mode) or (owned and before.st_uid != os.getuid())
+                or (fresh_after is not None and before.st_nlink != 1)):
             return None, None
         if fresh_after is None:
             if before.st_size > limit:
@@ -532,7 +536,7 @@ def _namelist(text):
 
 
 def _wrf(cwd, fresh_after):
-    directory = _open_wrf_dir(cwd)
+    directory = _open_work_dir(cwd)
     try:
         namelist, _ = _file_excerpt(directory, "namelist.input", NAMELIST_LIMIT)
         if not namelist:
@@ -571,47 +575,140 @@ def _wrf(cwd, fresh_after):
         os.close(directory)
 
 
+def log_rule_error(rule):
+    """Return a safe validation error for local settings and the standalone probe."""
+    if not isinstance(rule, dict) or rule.keys() != {"pattern", "file", "marker"}:
+        return "must be an object with pattern, file, and marker"
+    pattern, name, marker = (rule[key] for key in ("pattern", "file", "marker"))
+    if not isinstance(pattern, str) or not re.fullmatch(r"[A-Za-z0-9_.?* -]{1,128}", pattern):
+        return "pattern must be a job-name glob with only * and ? wildcards"
+    if (not isinstance(name, str) or name in {".", ".."}
+            or not re.fullmatch(r"[A-Za-z0-9_.-]{1,255}", name)):
+        return "file must be a single ASCII filename"
+    if not isinstance(marker, str) or not re.fullmatch(r"[A-Za-z][A-Za-z0-9_.-]{0,31}", marker):
+        return "marker must be an ASCII label starting with a letter"
+    return None
+
+
+def _log_progress(cwd, name, line_pattern, fresh_after):
+    directory = _open_work_dir(cwd)
+    try:
+        tail, stamp = _file_excerpt(directory, name, LOG_TAIL, fresh_after, owned=True)
+    finally:
+        os.close(directory)
+    if tail:
+        # File mtime cannot establish the age of a counter on an earlier line.
+        latest = tail.splitlines()
+        if not latest:
+            return {}
+        for done, total in reversed(line_pattern.findall(latest[-1])):
+            done, total = int(done), int(total)
+            if total > 0 and done <= total:
+                return {"done": done, "total": total, "stamp": stamp}
+    return {}
+
+
+def _log_name_matches(name, pattern):
+    if "*" not in pattern:
+        return fnmatchcase(name, pattern)
+    prefix, *pieces, suffix = pattern.split("*")
+    start, end = len(prefix), len(name) - len(suffix)
+    if start > end or not fnmatchcase(name[:start], prefix) or not fnmatchcase(name[end:], suffix):
+        return False
+    # Find each fixed-width piece in order. Older fnmatch implementations can
+    # backtrack across every combination of '*' matches in a long name.
+    for piece in filter(None, pieces):
+        part = re.compile(re.escape(piece).replace(r"\?", "."), re.DOTALL)
+        match = part.search(name, start, end)
+        if match is None:
+            return False
+        start = match.end()
+    return True
+
+
+def _active_paths(jobs, overrides):
+    paths = {}
+    for job in jobs:
+        if job["state"] in {"running", "paused"}:
+            cwd = overrides.get(job["id"], job.get("cwd"))
+            if isinstance(cwd, str) and cwd.startswith("/") and ".." not in cwd.split("/"):
+                paths[job["id"]] = os.path.normpath("/" + cwd.lstrip("/"))
+    return paths, Counter(paths.values())
+
+
 # Resolve built-ins at call time to support isolated fixtures and site overrides in code.
 SCHEDULERS = {
     "lsf": lambda username: _lsf(),
     "pbs": lambda username: _pbs(username),
     "slurm": lambda username: _slurm(username),
 }
+SCHEDULER_CLIENTS = (("slurm", "squeue", "scontrol"), ("lsf", "bjobs", "lsid"),
+                     ("pbs", "qstat", "pbsnodes"))
+
+
+def _detect_scheduler():
+    available = [(name, companion) for name, client, companion in SCHEDULER_CLIENTS
+                 if shutil.which(client)]
+    if not available:
+        raise ProbeError("unsupported")
+    if len(available) == 1:
+        return available[0][0]
+    # Some sites put compatibility queue commands for another scheduler on PATH.
+    confirmed = [name for name, companion in available if shutil.which(companion)]
+    if len(confirmed) == 1:
+        return confirmed[0]
+    raise ProbeError("ambiguous")
 
 
 def probe(config):
-    """Return scheduler jobs, with WRF progress when verified against the start."""
+    """Return scheduler jobs with progress verified against the start."""
     scheduler = config.get("scheduler")
+    if scheduler == "auto":
+        scheduler = _detect_scheduler()
     username = getpass.getuser()
     if not re.fullmatch(r"[A-Za-z0-9_][A-Za-z0-9_.-]*", username):
         raise ProbeError("invalid scheduler account name")
     adapter = SCHEDULERS.get(scheduler)
     if adapter is None:
         raise ProbeError("unsupported scheduler")
+    log_rule = config.get("logRule")
+    if "logRule" in config:
+        error = log_rule_error(log_rule)
+        if error:
+            raise ProbeError("logRule " + error)
+        line_pattern = re.compile(
+            r"(?<!\w)" + re.escape(log_rule["marker"]) + r"(?:[ \t]*:[ \t]*|[ \t]+)"
+            r"([0-9]{1,12})[ \t]*/[ \t]*([0-9]{1,12})(?![\w/]|\.[0-9])"
+        )
     jobs = adapter(username)
-    if "plugins" in config and "wrf" not in config["plugins"]:
-        for job in jobs:
-            job.pop("_fresh_after", None)
-        return jobs
+    config["detected"] = scheduler
 
-    overrides = config.get("wrf", {})
-    running_paths = {}
-    for job in jobs:
-        if job["state"] in {"running", "paused"}:
-            cwd = overrides.get(job["id"], job.get("cwd"))
-            if isinstance(cwd, str) and cwd.startswith("/") and ".." not in cwd.split("/"):
-                running_paths[job["id"]] = os.path.normpath("/" + cwd.lstrip("/"))
-    usage = Counter(running_paths.values())
-    examined = 0
+    wrf_enabled = "plugins" not in config or "wrf" in config["plugins"]
+    wrf_paths, wrf_usage = _active_paths(jobs, config.get("wrf", {})) if wrf_enabled else ({}, {})
+    log_paths, log_usage = _active_paths(jobs, {}) if log_rule else ({}, {})
+    wrf_examined = log_examined = 0
     for job in jobs:
         fresh_after = job.pop("_fresh_after", None)
-        cwd = running_paths.get(job["id"])
-        if (job["state"] != "running" or fresh_after is None or not cwd
-                or usage[cwd] != 1 or examined >= MAX_WRF_JOBS):
+        if job["state"] != "running" or fresh_after is None:
             continue
-        examined += 1
-        try:
-            job.update(_wrf(cwd, fresh_after))
-        except (OSError, ValueError, KeyError, OverflowError):
-            pass
+        # A generic log fills a gap in WRF progress. Explicit progress JSON and
+        # cycle receipts still take precedence when applied after this probe.
+        wrf_cwd = wrf_paths.get(job["id"])
+        if wrf_cwd and wrf_usage[wrf_cwd] == 1 and wrf_examined < MAX_WRF_JOBS:
+            wrf_examined += 1
+            try:
+                progress = _wrf(wrf_cwd, fresh_after)
+            except (OSError, ValueError, KeyError, OverflowError):
+                progress = {}
+            if progress:
+                job.update(progress)
+                continue
+        log_cwd = log_paths.get(job["id"])
+        if (log_cwd and log_usage[log_cwd] == 1 and log_examined < MAX_LOG_JOBS
+                and _log_name_matches(job["name"], log_rule["pattern"])):
+            log_examined += 1
+            try:
+                job.update(_log_progress(log_cwd, log_rule["file"], line_pattern, fresh_after))
+            except (OSError, ValueError):
+                pass
     return jobs

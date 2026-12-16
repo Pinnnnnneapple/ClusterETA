@@ -50,7 +50,8 @@ def remote(host):
            "-oStrictHostKeyChecking=yes", "-oClearAllForwardings=yes", "-oForwardAgent=no"]
     if host.get("identity"):
         cmd += ["-i", os.path.expanduser(host["identity"])]
-    cfg = {k: host[k] for k in ("scheduler", "wrf", "campaigns", "cycles", "plugins") if k in host}
+    remote_keys = ("scheduler", "wrf", "campaigns", "cycles", "plugins", "logRule")
+    cfg = {key: host[key] for key in remote_keys if key in host}
     script = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in ("probe.py", "sources.py"))
     script += "\ncfg=json.loads(%r)\n" % json.dumps(cfg, allow_nan=False)
     script += "print('HPC_RESULT='+json.dumps(apply_plugins(probe(cfg), cfg), allow_nan=False))\n"
