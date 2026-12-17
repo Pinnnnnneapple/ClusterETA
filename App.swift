@@ -1,5 +1,6 @@
 import AppKit
 import CoreGraphics
+import Security
 import SwiftUI
 import UserNotifications
 
@@ -119,6 +120,9 @@ struct Job: Decodable {
     private(set) var state: String
     let progress: Double?
     private(set) var eta: Double?
+    private(set) var etaSource: String?
+    private(set) var etaReason: String?
+    private(set) var eta_spread: [Double]?
     let elapsed: Double?
     private(set) var note: String?
     let group: String?
@@ -187,6 +191,47 @@ struct Job: Decodable {
         return eta
     }
 
+    var estimateSourceLabel: String? {
+        switch etaSource {
+        case "live": tr("实时进度", "Live progress")
+        case "history": tr("历史记录", "Past runs")
+        case "combined": tr("实时进度和历史记录", "Live progress and past runs")
+        default: nil
+        }
+    }
+
+    var estimateRange: ClosedRange<Double>? {
+        guard remainingSeconds != nil, let values = eta_spread, values.count == 2,
+              values.allSatisfy(\.isFinite), values[0] >= 0, values[0] < values[1] else { return nil }
+        return values[0]...values[1]
+    }
+
+    var estimateUnavailable: String? {
+        guard remainingSeconds == nil else { return nil }
+        switch etaReason {
+        case "queued": return tr("开始运行后才能估算", "Estimate available after the job starts")
+        case "paused": return tr("作业已暂停", "The job is paused")
+        case "stalled": return tr("进度停滞", "Progress has stalled")
+        case "stale": return tr("作业状态已过期", "The job status is out of date")
+        case "inactive": return tr("当前作业状态无法估算", "The current job state does not support an estimate")
+        case "controller": return tr("主控任务没有独立计算进度", "The controller has no separate compute progress")
+        case "invalid_progress": return tr("进度记录不一致", "Progress records are inconsistent")
+        case "stale_progress": return tr("进度记录已过期", "The progress record is out of date")
+        case "insufficient_samples":
+            if isGroup { return tr("可比的整组历史记录不足", "Too few comparable runs for the whole group") }
+            if progressBasis == "wrf" {
+                return tr("实时估算需最近 30 分钟内至少 3 条进度记录",
+                          "Live estimates need at least 3 progress records within the past 30 minutes")
+            }
+            return tr("可比的作业历史记录不足", "Too few comparable past runs")
+        case "beyond_history": return tr("已运行时间超出可比历史记录", "Elapsed time exceeds comparable past runs")
+        case "missing_progress": return tr("缺少可用的进度记录", "No usable progress record")
+        case "completed", "failed": return nil
+        default: return status == .running && !isController
+            ? tr("缺少估算所需的数据", "Not enough data for an estimate") : nil
+        }
+    }
+
     var unitLabel: String? {
         unitIndex.map { tr("单元 #\($0)", "Unit #\($0)") }
     }
@@ -224,6 +269,9 @@ struct Job: Decodable {
         var job = self
         job.state = "stale"
         job.eta = nil
+        job.etaSource = nil
+        job.etaReason = "stale"
+        job.eta_spread = nil
         job.note = tr("刷新失败 · 上次记录", "Refresh failed · Last known data")
         if id.hasPrefix("bg-"), resolvedBy?.hasPrefix("bg-") == true {
             job.resolvedBy = nil
@@ -240,6 +288,23 @@ struct JobSection: Identifiable {
     var workers: [Job] { children.filter { $0.role == "worker" } }
     var controllers: [Job] { children.filter(\.isController) }
     var alertCount: Int { children.count { $0.requiresAttention } }
+    var runningCount: Int { children.count { !$0.isSummary && $0.status == .running } }
+    var runningBreakdown: String? {
+        let controllerCount = controllers.count { $0.status == .running }
+        guard controllerCount > 0 else { return nil }
+        let workerCount = workers.count { $0.status == .running }
+        let otherCount = runningCount - controllerCount - workerCount
+        let controllersLabel = controllerCount == 1 ? "controller" : "controllers"
+        var roles = [tr("\(controllerCount) 主控", "\(controllerCount) \(controllersLabel)")]
+        if workerCount > 0 {
+            let workersLabel = workerCount == 1 ? "worker" : "workers"
+            roles.append(tr("\(workerCount) 计算", "\(workerCount) \(workersLabel)"))
+        }
+        if otherCount > 0 {
+            roles.append(tr("\(otherCount) 其他", "\(otherCount) other"))
+        }
+        return roles.joined(separator: " · ")
+    }
     var activeUnits: [Job] {
         workers
             .filter { $0.status == .running && $0.unitIndex != nil }
@@ -313,6 +378,145 @@ enum LocalPython {
     }
 }
 
+enum AlertEvent: String, CaseIterable, Identifiable {
+    case completed, failed, stalled, timeout, resolved, queued
+
+    static let preferencesKey = "AlertEvents"
+    static let defaults = allCases.filter { $0 != .queued }.map(\.rawValue)
+    var id: Self { self }
+
+    var label: (zh: String, en: String) {
+        switch self {
+        case .completed: ("完成", "Completed")
+        case .failed: ("失败或中断", "Failed or interrupted")
+        case .stalled: ("停滞", "Stalled")
+        case .timeout: ("可能超时", "May time out")
+        case .resolved: ("恢复并验收", "Recovered and verified")
+        case .queued: ("排队至少 1 小时", "Queued for at least 1 hour")
+        }
+    }
+}
+
+enum BarkCredential {
+    static let enabledKey = "BarkEnabled"
+
+    private static var item: [String: Any] {
+        [kSecClass as String: kSecClassGenericPassword,
+         kSecAttrService as String: "io.github.hpcmonitor.desktop.bark",
+         kSecAttrAccount as String: "push-url"]
+    }
+
+    static func isSaved() -> Bool {
+        SecItemCopyMatching(item as CFDictionary, nil) == errSecSuccess
+    }
+
+    static func read() -> String? {
+        var query = item
+        query[kSecReturnData as String] = true
+        var result: CFTypeRef?
+        guard SecItemCopyMatching(query as CFDictionary, &result) == errSecSuccess,
+              let data = result as? Data else { return nil }
+        return String(data: data, encoding: .utf8)
+    }
+
+    static func save(_ url: String) -> Bool {
+        let value = Data(url.utf8)
+        var entry = item
+        entry[kSecValueData as String] = value
+        let status = SecItemAdd(entry as CFDictionary, nil)
+        if status == errSecDuplicateItem {
+            return SecItemUpdate(item as CFDictionary, [kSecValueData as String: value] as CFDictionary) == errSecSuccess
+        }
+        return status == errSecSuccess
+    }
+
+    static func remove() -> Bool {
+        let status = SecItemDelete(item as CFDictionary)
+        return status == errSecSuccess || status == errSecItemNotFound
+    }
+}
+
+struct AlertNotice: Codable {
+    let title: String
+    let body: String
+    let level: String
+}
+
+enum JobAlerts {
+    private struct Reply: Decodable { let ok: Bool }
+    private enum Failure: Error { case unavailable, invalidResponse }
+
+    static func observe(snapshot: Data, previous: Data, events: [String], zh: Bool) async throws -> (Data, [AlertNotice]) {
+        try await Task.detached(priority: .utility) {
+            let body = try JSONSerialization.data(withJSONObject: [
+                "op": "observe", "snapshot": JSONSerialization.jsonObject(with: snapshot),
+                "previous": JSONSerialization.jsonObject(with: previous), "events": events, "zh": zh
+            ])
+            let result = try run(body)
+            guard let response = try JSONSerialization.jsonObject(with: result) as? [String: Any],
+                  let next = response["previous"] as? [String: Any], let notices = response["notices"] else {
+                throw Failure.invalidResponse
+            }
+            return (try JSONSerialization.data(withJSONObject: next),
+                    try JSONDecoder().decode([AlertNotice].self, from: JSONSerialization.data(withJSONObject: notices)))
+        }.value
+    }
+
+    static func validate(_ url: String, zh: Bool) async -> Bool {
+        await Task.detached(priority: .utility) { request(["op": "validate", "url": url, "zh": zh]) }.value
+    }
+
+    static func test(zh: Bool) async -> Bool {
+        await Task.detached(priority: .utility) {
+            guard let url = BarkCredential.read() else { return false }
+            return request(["op": "test", "url": url, "zh": zh])
+        }.value
+    }
+
+    static func send(_ notices: [AlertNotice]) async {
+        await Task.detached(priority: .utility) {
+            guard UserDefaults.standard.bool(forKey: BarkCredential.enabledKey),
+                  let url = BarkCredential.read(),
+                  let items = try? JSONSerialization.jsonObject(with: JSONEncoder().encode(notices)) else { return }
+            _ = request(["op": "send", "url": url, "notices": items])
+        }.value
+    }
+
+    private static func request(_ fields: [String: Any]) -> Bool {
+        guard let payload = try? JSONSerialization.data(withJSONObject: fields),
+              let result = try? run(payload), let reply = try? JSONDecoder().decode(Reply.self, from: result) else { return false }
+        return reply.ok
+    }
+
+    private static func run(_ payload: Data) throws -> Data {
+        guard let script = Bundle.main.url(forResource: "alerts", withExtension: "py"),
+              let python = LocalPython.executable else { throw Failure.unavailable }
+        let process = Process()
+        let input = Pipe()
+        let output = Pipe()
+        process.executableURL = python
+        process.arguments = LocalPython.arguments(for: script)
+        process.standardInput = input
+        process.standardOutput = output
+        process.standardError = FileHandle.nullDevice
+        try process.run()
+        input.fileHandleForReading.closeFile()
+        output.fileHandleForWriting.closeFile()
+        do {
+            try input.fileHandleForWriting.write(contentsOf: payload)
+            try input.fileHandleForWriting.close()
+        } catch {
+            try? input.fileHandleForWriting.close()
+            process.waitUntilExit()
+            throw error
+        }
+        let data = output.fileHandleForReading.readDataToEndOfFile()
+        process.waitUntilExit()
+        guard process.terminationStatus == 0 else { throw Failure.invalidResponse }
+        return data
+    }
+}
+
 enum Collector {
     static func readDemo() throws -> Snapshot {
         guard let url = Bundle.main.url(forResource: "demo", withExtension: "json"),
@@ -323,7 +527,7 @@ enum Collector {
         return Snapshot(updated: Date().timeIntervalSince1970, jobs: sample.jobs, errors: sample.errors)
     }
 
-    static func read() async throws -> Snapshot {
+    static func read() async throws -> (snapshot: Snapshot, data: Data) {
         let script = Bundle.main.url(forResource: "collect", withExtension: "py")
         return try await Task.detached(priority: .utility) {
             let data: Data
@@ -352,7 +556,7 @@ enum Collector {
                 }
             }
             do {
-                return try JSONDecoder().decode(Snapshot.self, from: data)
+                return (try JSONDecoder().decode(Snapshot.self, from: data), data)
             } catch {
                 throw CollectorError.invalidSnapshot
             }
@@ -365,11 +569,11 @@ final class Monitor: ObservableObject {
     @Published private(set) var snapshot: Snapshot?
     @Published private(set) var collecting = false
     @Published private(set) var refreshError: String?
+    @Published private(set) var alertObservationError: String?
     @Published private(set) var interfaceLanguage = languagePreference
     @Published var desktopVisible = false
 
-    private var observedStates: [[String]: JobState] = [:]
-    private var alertedTimeouts: Set<[String]> = []
+    private var observedAlerts = Data("{}".utf8)
     let isDemo: Bool
     var didChange: (() -> Void)?
 
@@ -399,7 +603,9 @@ final class Monitor: ObservableObject {
         return !files.fileExists(atPath: data.appendingPathComponent("config.json").path)
     }
 
-    var errors: [String] { (refreshError.map { [$0] } ?? []) + (snapshot?.errors ?? []).map(translatedError) }
+    var errors: [String] {
+        [refreshError, alertObservationError].compactMap { $0 } + (snapshot?.errors ?? []).map(translatedError)
+    }
     var updateDate: Date? { snapshot.map { Date(timeIntervalSince1970: $0.updated) } }
 
     var jobs: [Job] {
@@ -448,8 +654,8 @@ final class Monitor: ObservableObject {
                 }
                 let result = try await Collector.read()
                 refreshError = nil
-                snapshot = result
-                observeTransitions(result.jobs)
+                snapshot = result.snapshot
+                await observeTransitions(result.data)
             } catch {
                 refreshError = error.localizedDescription
                 if !isDemo, let previous = snapshot {
@@ -460,38 +666,35 @@ final class Monitor: ObservableObject {
         }
     }
 
-    private func observeTransitions(_ jobs: [Job]) {
+    private func observeTransitions(_ data: Data) async {
         guard !isOffline else { return }
-        let notificationsEnabled = UserDefaults.standard.bool(forKey: "NotifyJobs")
-        var notices: [(job: Job, label: String)] = []
-        for job in jobs where !job.isSummary {
-            let status = job.status
-            guard status != .stale && status != .unknown else { continue }
-            let previous = observedStates.updateValue(status, forKey: job.key)
-            guard notificationsEnabled else { continue }
-            if let previous, previous != status, status.isAlert || status == .completed {
-                notices.append((job, status.label))
-            } else if status == .running, job.note?.contains("可能超时") == true,
-                      alertedTimeouts.insert(job.key).inserted {
-                notices.append((job, tr("可能超时", "May time out")))
-            }
+        let defaults = UserDefaults.standard
+        let events = defaults.stringArray(forKey: AlertEvent.preferencesKey) ?? AlertEvent.defaults
+        let notices: [AlertNotice]
+        do {
+            (observedAlerts, notices) = try await JobAlerts.observe(
+                snapshot: data, previous: observedAlerts, events: events, zh: tr("zh", "en") == "zh"
+            )
+            alertObservationError = nil
+        } catch {
+            observedAlerts = Data("{}".utf8)
+            alertObservationError = tr("无法检查作业通知", "Job alerts could not be checked")
+            return
         }
         guard !notices.isEmpty else { return }
+        if defaults.bool(forKey: BarkCredential.enabledKey) {
+            Task { await JobAlerts.send(notices) }
+        }
+        guard defaults.bool(forKey: "NotifyJobs") else { return }
         let center = UNUserNotificationCenter.current()
-        if notices.count > 3 {
+        let authorization = await center.notificationSettings().authorizationStatus
+        guard authorization == .authorized || authorization == .provisional else { return }
+        for notice in notices {
             let content = UNMutableNotificationContent()
-            content.title = tr("集群任务状态更新", "Cluster job updates")
-            content.body = notices.prefix(3).map { "\($0.job.title) · \($0.label)" }
-                .joined(separator: tr("，", ", "))
-                + tr("，另有 \(notices.count - 3) 项。", ", and \(notices.count - 3) more.")
-            center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-        } else {
-            for (job, label) in notices {
-                let content = UNMutableNotificationContent()
-                content.title = tr("集群任务 · \(label)", "Cluster job · \(label)")
-                content.body = "\(job.title) · \(job.location)"
-                center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
-            }
+            content.title = notice.title
+            content.body = notice.body
+            content.threadIdentifier = "ClusterETA.jobs"
+            try? await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
     }
 }
@@ -636,6 +839,44 @@ struct Remaining: View {
     }
 }
 
+struct EstimateDetails: View {
+    let asOf: Date
+    let job: Job
+
+    var body: some View {
+        if job.remainingSeconds != nil {
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: 5) { estimateLabels }
+                VStack(alignment: .leading, spacing: 2) { estimateLabels }
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        } else if let reason = job.estimateUnavailable {
+            Text(tr("剩余未知 · \(reason)", "ETA unknown · \(reason)"))
+                .font(.caption2)
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+        }
+    }
+
+    @ViewBuilder private var estimateLabels: some View {
+        if let source = job.estimateSourceLabel {
+            Text(source)
+        }
+        if let limits = job.estimateRange {
+            TimelineView(.periodic(from: .now, by: 60)) { context in
+                let elapsed = max(0, context.date.timeIntervalSince(asOf))
+                if elapsed < limits.upperBound {
+                    let lower = elapsed >= limits.lowerBound ? "0" : duration(limits.lowerBound - elapsed)
+                    let upper = duration(limits.upperBound - elapsed)
+                    Text(tr("范围 \(lower)–\(upper)", "Range \(lower)–\(upper)"))
+                        .monospacedDigit()
+                }
+            }
+        }
+    }
+}
+
 struct JobDetailRow: View {
     let asOf: Date
     let job: Job
@@ -696,6 +937,8 @@ struct JobDetailRow: View {
                         .font(.caption2)
                         .foregroundStyle(.secondary)
                 }
+                EstimateDetails(asOf: asOf, job: job)
+                    .multilineTextAlignment(.trailing)
                 if let elapsed = job.elapsed {
                     Text(tr("已运行 \(duration(elapsed))", "Elapsed \(duration(elapsed))"))
                         .font(.caption2)
@@ -837,6 +1080,7 @@ struct JobGroupRow: View {
                 }
                 .font(.caption)
             }
+            EstimateDetails(asOf: asOf, job: job)
         }
     }
 
@@ -1117,6 +1361,12 @@ struct CompactJob: View {
                 Text(job.title).lineLimit(1).truncationMode(.middle)
                     .help("\(job.title) · \(job.location)")
                 Spacer(minLength: 2)
+                if job.isGroup, section.runningCount > 0 {
+                    Text(tr("运行 ×\(section.runningCount)", "Running ×\(section.runningCount)"))
+                        .foregroundStyle(Palette.teal)
+                        .fixedSize()
+                        .accessibilityLabel(tr("\(section.runningCount) 个作业运行中", "\(section.runningCount) jobs running"))
+                }
                 if section.alertCount > 0 {
                     Label("\(section.alertCount)", systemImage: "exclamationmark.circle.fill")
                         .foregroundStyle(.orange)
@@ -1141,7 +1391,7 @@ struct CompactJob: View {
                         .foregroundStyle(.secondary)
                         .fixedSize()
                         .accessibilityLabel(tr("进度 \(progress.formatted(.percent))", "Progress \(progress.formatted(.percent))"))
-                } else {
+                } else if !job.isGroup || section.runningCount == 0 {
                     Text(job.status.label)
                         .foregroundStyle(.secondary)
                         .fixedSize()
@@ -1149,7 +1399,16 @@ struct CompactJob: View {
             }
             if job.isGroup {
                 groupActivity
+                if let eta = job.remainingSeconds {
+                    HStack(spacing: 5) {
+                        Text(tr("整组剩余", "Group remaining")).foregroundStyle(.secondary)
+                        Remaining(deadline: asOf.addingTimeInterval(eta))
+                    }
+                } else if job.status == .stale, job.computedCount != nil {
+                    Text(job.status.label).foregroundStyle(.secondary)
+                }
             }
+            EstimateDetails(asOf: asOf, job: job)
             if let progress = job.fraction {
                 ProgressStrip(value: progress, color: job.status.color)
             }
@@ -1160,27 +1419,24 @@ struct CompactJob: View {
 
     @ViewBuilder
     private var groupActivity: some View {
-        let units = section.activeUnits
-        if let unit = units.first, let label = unit.unitLabel {
+        if let roles = section.runningBreakdown {
+            Text(roles).foregroundStyle(.secondary)
+        }
+        if let unit = section.activeUnits.first, let label = unit.unitLabel {
             HStack(spacing: 6) {
                 Text(label)
                 if unit.progressBasis == "wrf", let fraction = unit.fraction {
                     Text("WRF \(fraction.formatted(.percent.precision(.fractionLength(0))))")
-                    if let eta = unit.remainingSeconds {
+                    if job.remainingSeconds == nil, let eta = unit.remainingSeconds {
                         Remaining(deadline: asOf.addingTimeInterval(eta))
                     }
-                }
-                if units.count > 1 {
-                    Text("+\(units.count - 1)")
                 }
             }
             .monospacedDigit()
             .foregroundStyle(.secondary)
-        } else if let eta = job.remainingSeconds {
-            Remaining(deadline: asOf.addingTimeInterval(eta))
-        } else if job.status == .stale, job.computedCount != nil {
-            Text(job.status.label)
-                .foregroundStyle(.secondary)
+            if job.remainingSeconds == nil, unit.remainingSeconds != nil {
+                EstimateDetails(asOf: asOf, job: unit)
+            }
         }
     }
 }
@@ -1432,7 +1688,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             requestedNotifications = true
             let center = UNUserNotificationCenter.current()
             center.delegate = self
-            center.requestAuthorization(options: [.alert]) { _, _ in }
+            Task {
+                if await center.notificationSettings().authorizationStatus == .notDetermined {
+                    _ = try? await center.requestAuthorization(options: [.alert])
+                }
+            }
         }
         timer?.invalidate()
         let minutes = min(30, max(5, defaults.integer(forKey: "RefreshMinutes")))

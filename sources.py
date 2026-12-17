@@ -572,6 +572,7 @@ class _GenerationReceipts:
         self.budget = budget
         self.dirs = dirs
         self.intents = {}
+        self.ledger_stamps = []
         _campaign_require(self.path.is_absolute() and ".." not in self.path.parts
                           and len(self.path.parts) <= 48 and
                           _campaign_int(self.size, 128) and _campaign_int(self.generations, 128)
@@ -614,12 +615,14 @@ class _GenerationReceipts:
     def ledger(self, generation):
         path = self.root / ("g%02d" % generation) / "wrf.accepted.json"
         try:
-            ledger, _, _ = self.read(path)
+            ledger, _, stamp = self.read(path)
         except FileNotFoundError:
             if generation < self.generation:
                 raise
             return {}
         _campaign_require(ledger.keys() == self.keys)
+        if generation < self.generation:
+            self.ledger_stamps.append(stamp)
         return ledger
 
     def score_row(self, row):
@@ -788,11 +791,16 @@ def _generation_snapshot(item, row, scheduler_rows, scheduler, budget, dirs):
         data.update(accepted=accepted, generationDone=generation_done, done=done, total=total,
                     stamp=stamp, progress=done / total,
                     note="部分实时计分记录待核实" if degraded else "计分进度 · 科研验收另行核实")
+        if not degraded:
+            # Adjacent accepted generations include queueing, retries, and array concurrency.
+            # These stamps reuse the ledger reads already required for progress verification.
+            data["generationReceipts"] = receipts.ledger_stamps[-8:]
         if receipts.phase == "finished":
             reason = receipts.checkpoint.get("stop_reason")
             if (receipts.stage == "wrf" and accepted == receipts.generation * receipts.size
                     and isinstance(reason, str) and reason.strip()):
-                data.update(state="completed", note="调度结束 · 科研验收另行核实")
+                data.update(state="completed", generationReceiptVerified=True,
+                            note="调度结束 · 科研验收另行核实")
             else:
                 data["note"] = "结束记录待核实"
     # Preserve a separate check for array identity even if historical verification
@@ -926,38 +934,113 @@ def _campaigns(rows, config):
     return rows
 
 
-def cycles(rows, config):
-    """Read consecutive cycle receipts. These are progress hints, not scientific QC."""
-    for row in rows:
-        spec = config.get("cycles", {}).get(row["id"])
-        if not spec or row["name"] != spec["name"] or row["state"] != "running":
-            continue
-        stamps = spec["stamps"]
-        root = Path(spec["folder"])
-        times = []
-        try:
-            if not 0 < len(stamps) <= 500 or len(set(stamps)) != len(stamps):
-                raise ValueError("invalid cycle sequence")
-            published = set(os.listdir(str(root)))
-            for key in stamps:
-                if key not in published:
+def _cycle_times(root, group, stamps, budget, now):
+    if (not 0 < len(stamps) <= 500 or len(set(stamps)) != len(stamps)
+            or ".." in root.parts or len(root.parts) > 48):
+        raise ValueError("invalid cycle sequence")
+    times, dirs = [], OrderedDict()
+    try:
+        _campaign_parent(root, dirs)
+        for key in stamps:
+            if not isinstance(key, str) or not key or "/" in key or key in (".", ".."):
+                raise ValueError("invalid cycle stamp")
+            path = root / key
+            try:
+                data, _, mtime = _campaign_json(path / "COMPLETE.json", budget, dirs)
+            except FileNotFoundError:
+                # A published directory without its receipt is inconsistent.
+                try:
+                    path.lstat()
+                except FileNotFoundError:
                     break
-                times.append(key)
-            if not times:
-                continue
-            recent = []
-            for key in times:
-                data, ts = small(root / key / "COMPLETE.json")
-                if (data.get("stamp") != key or data.get("status") != "PASS"
-                        or data.get("group") != spec["group"]):
-                    raise ValueError("inconsistent cycle")
-                if ts >= float(row["start_hint"]) and ts <= time.time():
-                    recent.append(ts)
+                raise
+            if not _matches(data, dict(stamp=key, status="PASS", group=group)):
+                raise ValueError("inconsistent cycle")
+            if "completed_utc" in data and abs(_utc_seconds(data["completed_utc"]) - mtime) > 60:
+                raise ValueError("inconsistent cycle completion time")
+            if not 0 < mtime <= now:
+                raise ValueError("invalid cycle completion time")
+            times.append(mtime)
+    finally:
+        for fd in dirs.values():
+            os.close(fd)
+    return times
+
+
+def _cycle_start(row, now):
+    try:
+        start = float(row.get("start_hint"))
+        submitted = row.get("submitted", 0)
+        if 0 <= submitted <= start <= now and start > 0:
+            return start
+    except (ValueError, TypeError, OverflowError):
+        pass
+    return None
+
+
+def _cycle_timing(row, peers, times, now):
+    start = _cycle_start(row, now)
+    if start is None or any(peer is not row and peer["state"] == "running" for peer in peers):
+        return [], {"invalid": True}
+    # Report observed allocation boundaries so a later poll can still compare
+    # resource configurations after a finished scheduler row ages out.
+    allocations = []
+    for peer in peers:
+        if peer is row:
+            continue
+        began = _cycle_start(peer, now)
+        finished = peer.get("finished")
+        if began is None or began >= start:
+            continue
+        end = start
+        if type(finished) in (int, float) and began <= finished < start:
+            end = finished
+        allocations.append([began, end, peer.get("resources")])
+    allocations = sorted(allocations, key=lambda allocation: allocation[0])[-63:]
+    allocations.append([start, now, row.get("resources")])
+
+    # Reordered or repeated timestamps cannot establish the cadence of this
+    # canonical chain, even when all cycle counts are independently valid.
+    if any(a >= b for a, b in zip(times, times[1:])):
+        return [], {"invalid": True, "allocations": allocations}
+    live = [stamp for stamp in times if stamp >= start][-8:]
+    older = [stamp for stamp in times if stamp < start][-16:]
+    history = [[b, b - a] for a, b in zip(older, older[1:])]
+    return live, {"start": start, "history": history, "allocations": allocations}
+
+
+def cycles(rows, config):
+    """Read one canonical chain per configured cycle group, within a shared budget."""
+    definitions = config.get("cycles", {})
+    identifiers = Counter(row["id"] for row in rows)
+    groups = {}
+    for row in rows:
+        spec = definitions.get(row["id"])
+        if not spec or row["name"] != spec["name"] or identifiers[row["id"]] != 1:
+            continue
+        key = (Path(spec["folder"]).expanduser().absolute(), spec["group"], tuple(spec["stamps"]))
+        groups.setdefault(key, []).append(row)
+    # Receipt scans share a small deadline apart from scheduler and campaign work.
+    budget = {"reads": 5000, "bytes": 64 * 1024 * 1024, "deadline": time.monotonic() + 5}
+    now = time.time()
+    for (root, group, stamps), peers in groups.items():
+        active = [row for row in peers if row["state"] == "running"]
+        if not active:
+            continue
+        try:
+            times = _cycle_times(root, group, stamps, budget, now)
+        except _CAMPAIGN_ERRORS:
+            for row in active:
+                row["cycleReadInvalid"] = True
+                row["note"] = "轮次记录待核实"
+            continue
+        for row in active:
+            recent, evidence = _cycle_timing(row, peers, times, now)
             row.pop("progressBasis", None)
-            row.update(done=len(times), total=len(stamps), stamp=ts, receipts=recent[-8:],
+            row.update(done=len(times), total=len(stamps), receipts=recent, cycleEvidence=evidence,
                        note="已发布 %d/%d 轮" % (len(times), len(stamps)))
-        except (OSError, ValueError, KeyError, TypeError):
-            row["note"] = "轮次记录待核实"
+            if times:
+                row["stamp"] = times[-1]
     return rows
 
 

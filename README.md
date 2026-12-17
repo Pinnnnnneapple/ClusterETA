@@ -4,7 +4,7 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.6.0 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
+**0.7.0 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
 
 ## Download and quick start
 
@@ -66,11 +66,13 @@ python3 -B hpcmon.py status 12345 --host Lab
 
 ## Understanding predictions
 
-For a live progress estimate, including an individual WRF simulation, the estimator needs three fresh readings at distinct times in the same attempt. It uses the median of recent interval speeds. Ordinary jobs can use a historical fallback with at least three comparable successful durations longer than the current elapsed time. Queued jobs and groups with uncertain durations show an unknown ETA. Scheduler time limits support timeout warnings. A missing job is never inferred to have succeeded.
+Desktop estimates identify the evidence used. You may see live progress, comparable history, or both, with an observed range when the evidence supports one. A live estimate for an individual WRF simulation needs three fresh readings at distinct times in the same attempt. Ordinary jobs can use a historical estimate with at least three comparable successful durations longer than the current elapsed time.
+
+For jobs tracked by cycle receipts, the collector needs at least three valid comparable intervals from the current attempt or compatible history. It can combine historical intervals with compatible current intervals. Estimates cover the remaining recorded cycles. Queued jobs, unavailable or stale evidence, and unusually long current cycles can leave the ETA unknown. Scheduler time limits support timeout warnings. A missing job is never inferred to have succeeded.
 
 ## Job groups and campaigns
 
-The desktop apps group visible members of a scheduler array on the same host. The detailed view keeps their raw job IDs and states. Add `groups` inside a host to link a batch or attach its controller jobs. This example uses run-specific names.
+The desktop apps group visible members of a scheduler array on the same host. The overview counts individual jobs, including controllers. The ×N badge shows the number of visible running members in a group. Expand a group to see their job IDs and states. Add `groups` inside a host to link a batch or attach its controller jobs. This example uses run-specific names.
 
 ```json
 {
@@ -87,7 +89,13 @@ The desktop apps group visible members of a scheduler array on the same host. Th
 
 Each group needs a unique `name`. The optional `campaign` matches a `campaigns[].name` on this host exactly. `members` and `controllers` are optional lists of case-insensitive job name prefixes that must end at the full name or before `.`, `_`, or `-`. `jobIds` and `controllerIds` are optional lists of exact scheduler IDs. Use stable, run-specific prefixes for future jobs. Ambiguous matches stay separate. Grouping alone leaves progress and duration unknown.
 
-Campaigns can still read legacy checkpoints with `name`, `path`, `size`, `generations` and `run`. Set `receiptLayout` to `generation-v1` and set `runId` to the exact run string to read compatible WRF campaign receipts. `path` points to the remote checkpoint and uses an absolute path or `~/`. The format needs the campaign's intents, score and QC receipts, and acceptance ledgers. Receipt-based worker linking uses exact Slurm, LSF, or PBS array IDs and names. Each dimension is capped at 128 and the product at 4,096. Computed progress includes current scores backed by verified receipts. The accepted count tracks scores recorded by the campaign as accepted. Scientific acceptance remains a separate assessment. Progress can be unknown if evidence is missing or inconsistent, or if receipt replay uses up the 20-second metadata budget shared by campaigns on the host. Campaign-wide ETA stays unknown.
+Campaigns can still read legacy checkpoints with `name`, `path`, `size`, `generations` and `run`. Set `receiptLayout` to `generation-v1` and set `runId` to the exact run string to read compatible WRF campaign receipts. `path` points to the remote checkpoint and uses an absolute path or `~/`. The format needs the campaign's intents, score and QC receipts, and acceptance ledgers. Receipt-based worker linking uses exact Slurm, LSF, or PBS array IDs and names. Each dimension is capped at 128 and the product at 4,096. Computed progress includes current scores backed by verified receipts. The accepted count tracks scores recorded by the campaign as accepted. Scientific acceptance remains a separate assessment. Progress can be unknown if evidence is missing or inconsistent, or if receipt replay uses up the 20-second metadata budget shared by campaigns on the host.
+
+Campaign ETA uses elapsed wall time between verified generations. With at least three valid intervals, it estimates the time left in the current generation and the time for later planned generations. If fewer than two past durations exceed the current generation's elapsed time, total ETA is unknown. A separate projection may still describe the later generations.
+
+## Notifications
+
+The desktop apps can notify you about status changes. Enable Bark in notification settings to also receive them on an iPhone. Bark gets configured display labels, status, and available progress. Scheduler names and IDs, host details, file paths, and logs stay in the collector. To receive alerts while your computer is asleep, you can run the one-shot sender on the cluster with cron. [Bark and cluster sender setup](docs/notifications.md#english)
 
 ## Privacy and verification
 

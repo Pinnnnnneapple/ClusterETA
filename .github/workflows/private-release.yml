@@ -58,7 +58,7 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - run: python -m pip install -r packaging/windows/requirements.txt
-      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_groups test_background test_background_collect test_win_background
+      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_groups test_background test_background_collect test_win_background test_alerts test_eta
       - shell: pwsh
         run: ./packaging/windows/build.ps1
       - shell: pwsh
@@ -106,9 +106,9 @@ jobs:
           cd release
           sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
           cat > notes.txt <<'NOTES'
-          Expand job groups to see array members and controllers. Campaign progress can use generation receipts, and verified recoveries stay linked to the original failure. Updated app icons for macOS and Windows.
+          Desktop totals reflect individual jobs, including controllers. Each group has a ×N badge showing its visible running members. Remaining-time estimates show their source and observed range when available. Timed cycles and verified WRF generations can use comparable past intervals. Enable Bark in notification settings for optional iPhone alerts. The source also includes a one-shot local scheduler sender for cron.
 
-          展开作业组可查看数组子任务和控制作业。实验进度可依据分代回执，已核实的恢复会关联原始失败。更新了 macOS 和 Windows 应用图标。
+          桌面统计计入每个实际作业，包括控制作业。作业组用 ×N 显示当前可见的运行中作业数。剩余时间会显示估算来源，有足够证据时也会显示范围。轮次任务和 WRF 分代实验可以用可比的历史耗时估算。在通知设置中启用 Bark，即可在 iPhone 接收可选提醒。源码还提供可由 cron 定时调用的集群本地推送脚本。
 
           macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
           Windows 10/11 x64. SSH access to your cluster is required for live monitoring.

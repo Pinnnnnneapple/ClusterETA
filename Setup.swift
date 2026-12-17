@@ -1,6 +1,7 @@
 import AppKit
 import SwiftUI
 import UniformTypeIdentifiers
+import UserNotifications
 
 private struct SetupHost: Decodable, Identifiable {
     let name: String
@@ -87,6 +88,13 @@ struct SetupView: View {
     @State private var refreshMinutes = 10
     @State private var notifyJobs = true
     @State private var language = "auto"
+    @State private var alertEvents = Set(AlertEvent.defaults)
+    @State private var systemNotifications: UNNotificationSettings?
+    @State private var barkEnabled = false
+    @State private var barkURL = ""
+    @State private var barkSaved = false
+    @State private var barkBusy = false
+    @State private var barkFeedback: BarkFeedback?
 
     @State private var existing = ""
     @State private var hosts: [SetupHost] = []
@@ -101,6 +109,10 @@ struct SetupView: View {
 
     private enum Notice {
         case imported, exported, copied, preferences
+    }
+
+    private enum BarkFeedback {
+        case saved, removed, sent, invalidURL, keychainError, testFailed
     }
 
     private var editing: Bool { !existing.isEmpty }
@@ -127,6 +139,7 @@ struct SetupView: View {
                         Text(tr("Advanced options", "高级选项"))
                             .font(.callout.weight(.medium))
                     }
+                    notifications
                     if let listError {
                         HStack(alignment: .top, spacing: 8) {
                             message(errorText(listError), icon: "exclamationmark.circle", color: .orange)
@@ -162,7 +175,12 @@ struct SetupView: View {
         .background(Color(nsColor: .windowBackgroundColor))
         .task {
             loadPreferences()
+            barkSaved = await Task.detached(priority: .utility) { BarkCredential.isSaved() }.value
+            await checkNotificationPermission()
             await loadHosts()
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            Task { await checkNotificationPermission() }
         }
     }
 
@@ -261,12 +279,6 @@ struct SetupView: View {
                     .labelsHidden()
                 }
                 GridRow {
-                    Text(tr("Notifications", "通知"))
-                    Toggle(tr("Job notifications", "作业通知"), isOn: $notifyJobs)
-                        .labelsHidden()
-                        .toggleStyle(.switch)
-                }
-                GridRow {
                     Text(tr("Language", "语言"))
                     Picker(tr("Language", "语言"), selection: $language) {
                         Text(tr("System", "跟随系统")).tag("auto")
@@ -291,6 +303,155 @@ struct SetupView: View {
         .font(.callout)
         .padding(15)
         .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var notifications: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text(tr("Job alerts", "作业通知")).font(.headline)
+            Toggle(tr("macOS notifications", "macOS 通知"), isOn: $notifyJobs)
+                .toggleStyle(.switch)
+            HStack(spacing: 8) {
+                Text(notificationPermissionLabel).foregroundStyle(.secondary)
+                if systemNotifications != nil {
+                    Button(systemNotifications?.authorizationStatus == .notDetermined
+                           ? tr("Allow notifications", "允许通知")
+                           : tr("System Settings", "系统设置"), action: manageNotificationPermission)
+                        .buttonStyle(.link)
+                }
+            }
+            Divider()
+            Toggle(tr("Send to iPhone with Bark", "用 Bark 发送到 iPhone"), isOn: $barkEnabled)
+                .toggleStyle(.switch)
+                .disabled(!barkSaved || barkBusy)
+            Text(tr("Bark receives the job alert text. ClusterETA stores the push URL in your Mac’s Keychain.",
+                    "Bark 会收到作业通知正文。ClusterETA 将推送网址存到 Mac 的钥匙串。"))
+                .foregroundStyle(.secondary)
+                .fixedSize(horizontal: false, vertical: true)
+            SecureField(barkSaved ? tr("Saved in Keychain · paste to replace", "已存入钥匙串 · 粘贴可替换")
+                        : tr("Paste Bark push URL", "粘贴 Bark 推送网址"), text: $barkURL)
+                .accessibilityLabel(tr("Bark push URL", "Bark 推送网址"))
+                .textFieldStyle(.roundedBorder)
+                .privacySensitive()
+                .disabled(barkBusy)
+            HStack {
+                Button(tr("Save URL", "保存网址"), action: saveBarkURL)
+                    .disabled(trimmed(barkURL).isEmpty || barkBusy)
+                Button(tr("Remove URL", "删除网址"), action: removeBarkURL)
+                    .disabled(!barkSaved || barkBusy)
+                Button(tr("Test Bark", "测试 Bark"), action: testBark)
+                    .disabled(!barkSaved || barkBusy || !trimmed(barkURL).isEmpty)
+                if barkBusy { ProgressView().controlSize(.small) }
+            }
+            if let barkFeedback {
+                barkResult(barkFeedback)
+            }
+            Divider()
+            Text(tr("Events for both channels", "两种通知渠道的事件")).fontWeight(.medium)
+            LazyVGrid(columns: [GridItem(.flexible(), alignment: .leading), GridItem(.flexible(), alignment: .leading)], spacing: 7) {
+                ForEach(AlertEvent.allCases) { event in
+                    Toggle(tr(event.label.en, event.label.zh), isOn: Binding(
+                        get: { alertEvents.contains(event.rawValue) },
+                        set: { if $0 { alertEvents.insert(event.rawValue) } else { alertEvents.remove(event.rawValue) } }
+                    ))
+                    .toggleStyle(.checkbox)
+                }
+            }
+            Button(tr("Save notification preferences", "保存通知偏好"), action: savePreferencesOnly)
+                .disabled(barkBusy)
+        }
+        .font(.callout)
+        .padding(15)
+        .background(Color(nsColor: .controlBackgroundColor), in: RoundedRectangle(cornerRadius: 12))
+    }
+
+    private var notificationPermissionLabel: String {
+        guard let systemNotifications else { return tr("Checking macOS permission…", "正在检查 macOS 权限…") }
+        switch systemNotifications.authorizationStatus {
+        case .notDetermined: return tr("macOS permission has never been requested.", "尚未向 macOS 申请权限。")
+        case .denied: return tr("Notifications are off in macOS System Settings.", "macOS 系统设置中已关闭通知。")
+        case .provisional: return tr("macOS delivers notifications quietly.", "macOS 会静默发送通知。")
+        case .authorized:
+            return systemNotifications.alertSetting == .enabled
+                ? tr("macOS allows alert banners.", "macOS 已允许通知横幅。")
+                : tr("macOS allows notifications. Banners are off.", "macOS 已允许通知，横幅已关闭。")
+        default: return tr("macOS permission is unavailable.", "无法核实 macOS 通知权限。")
+        }
+    }
+
+    private func checkNotificationPermission() async {
+        systemNotifications = await UNUserNotificationCenter.current().notificationSettings()
+    }
+
+    private func manageNotificationPermission() {
+        if systemNotifications?.authorizationStatus == .notDetermined {
+            Task {
+                _ = try? await UNUserNotificationCenter.current().requestAuthorization(options: [.alert])
+                await checkNotificationPermission()
+            }
+        } else if let url = URL(string: "x-apple.systempreferences:com.apple.Notifications-Settings.extension") {
+            NSWorkspace.shared.open(url)
+        }
+    }
+
+    private func saveBarkURL() {
+        let url = trimmed(barkURL)
+        let zh = tr("en", "zh") == "zh"
+        barkBusy = true
+        barkFeedback = nil
+        Task {
+            defer { barkBusy = false }
+            guard await JobAlerts.validate(url, zh: zh) else {
+                barkFeedback = .invalidURL
+                return
+            }
+            guard await Task.detached(priority: .utility, operation: { BarkCredential.save(url) }).value else {
+                barkFeedback = .keychainError
+                return
+            }
+            barkURL = ""
+            barkSaved = true
+            barkFeedback = .saved
+        }
+    }
+
+    private func removeBarkURL() {
+        barkBusy = true
+        barkFeedback = nil
+        Task {
+            defer { barkBusy = false }
+            guard await Task.detached(priority: .utility, operation: { BarkCredential.remove() }).value else {
+                barkFeedback = .keychainError
+                return
+            }
+            barkURL = ""
+            barkSaved = false
+            barkEnabled = false
+            UserDefaults.standard.set(false, forKey: BarkCredential.enabledKey)
+            barkFeedback = .removed
+        }
+    }
+
+    private func testBark() {
+        barkBusy = true
+        barkFeedback = nil
+        Task {
+            defer { barkBusy = false }
+            barkFeedback = await JobAlerts.test(zh: tr("en", "zh") == "zh") ? .sent : .testFailed
+        }
+    }
+
+    private func barkResult(_ feedback: BarkFeedback) -> some View {
+        let result: (text: String, success: Bool)
+        switch feedback {
+        case .saved: result = (tr("Bark URL saved in Keychain.", "Bark 网址已存入钥匙串。"), true)
+        case .removed: result = (tr("Bark URL removed.", "Bark 网址已删除。"), true)
+        case .sent: result = (tr("Bark accepted the test. Check your iPhone.", "Bark 已接收测试请求，请查看 iPhone。"), true)
+        case .invalidURL: result = (tr("Check that you pasted the full HTTPS push URL from Bark.", "请检查是否粘贴了 Bark 中完整的 HTTPS 推送网址。"), false)
+        case .keychainError: result = (tr("ClusterETA could not update the Keychain.", "ClusterETA 无法更新钥匙串。"), false)
+        case .testFailed: result = (tr("Could not send the Bark test. Check the saved URL and try again.", "Bark 测试发送失败，请检查已保存的网址后重试。"), false)
+        }
+        return message(result.text, icon: result.success ? "checkmark.circle" : "exclamationmark.circle",
+                       color: result.success ? .green : .orange)
     }
 
     private func field(_ label: String, placeholder: String, value: Binding<String>) -> some View {
@@ -412,6 +573,8 @@ struct SetupView: View {
         let minutes = defaults.integer(forKey: "RefreshMinutes")
         if Self.refreshOptions.contains(minutes) { refreshMinutes = minutes }
         if let stored = defaults.object(forKey: "NotifyJobs") as? Bool { notifyJobs = stored }
+        alertEvents = Set(defaults.stringArray(forKey: AlertEvent.preferencesKey) ?? AlertEvent.defaults)
+        barkEnabled = defaults.bool(forKey: BarkCredential.enabledKey)
         if let stored = defaults.string(forKey: "UILanguage"), Self.languages.contains(stored) { language = stored }
     }
 
@@ -486,6 +649,8 @@ struct SetupView: View {
         let defaults = UserDefaults.standard
         defaults.set(refreshMinutes, forKey: "RefreshMinutes")
         defaults.set(notifyJobs, forKey: "NotifyJobs")
+        defaults.set(AlertEvent.allCases.map(\.rawValue).filter { alertEvents.contains($0) }, forKey: AlertEvent.preferencesKey)
+        defaults.set(barkEnabled && barkSaved, forKey: BarkCredential.enabledKey)
         defaults.set(language, forKey: "UILanguage")
     }
 

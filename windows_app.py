@@ -7,26 +7,62 @@ import os
 import sys
 import tempfile
 import time
-from collections import Counter
+from collections import deque
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QEvent, QLocale, QLockFile, QObject, QPoint, QSettings, QThread, QTimer, Qt
+from PySide6.QtCore import QDir, QEvent, QLocale, QLockFile, QObject, QPoint, QSettings, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
-    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout,
+    QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLineEdit,
     QMenu, QMessageBox, QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout,
 )
 
+import alerts
 import collect
 import settings
 from demo import demo_snapshot
 from win_views import (
-    APP_NAME, Details, FloatWindow, apply_theme, current_snapshot, job_key,
-    label, make_icon, parse_snapshot, stale_snapshot, state_label, state_of, tr,
+    APP_NAME, Details, FloatWindow, apply_theme, current_snapshot,
+    label, make_icon, parse_snapshot, stale_snapshot, tr,
 )
 
 
 RUN_KEY = r"Software\Microsoft\Windows\CurrentVersion\Run"
-DEFAULT_PREFS = {"language": "system", "theme": "system", "refresh": 10, "float": True, "notifications": True}
+DEFAULT_PREFS = {"language": "system", "theme": "system", "refresh": 10, "float": True, "notifications": True,
+                 "bark": False, "alert_events": ",".join(event for event in alerts.EVENTS if event in alerts.DEFAULT_EVENTS)}
+BARK_TARGET = "ClusterETA/Bark"
+ERROR_NOT_FOUND = 1168
+
+
+class BarkCredential:
+    @staticmethod
+    def read():
+        import win32cred
+
+        try:
+            entry = win32cred.CredRead(BARK_TARGET, win32cred.CRED_TYPE_GENERIC, 0)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) == ERROR_NOT_FOUND:
+                return None
+            raise
+        return entry["CredentialBlob"].decode("utf-16-le")
+
+    @staticmethod
+    def save(url):
+        import win32cred
+
+        win32cred.CredWrite({"TargetName": BARK_TARGET, "Type": win32cred.CRED_TYPE_GENERIC,
+                            "Persist": win32cred.CRED_PERSIST_LOCAL_MACHINE,
+                            "CredentialBlob": url, "UserName": APP_NAME}, 0)
+
+    @staticmethod
+    def remove():
+        import win32cred
+
+        try:
+            win32cred.CredDelete(BARK_TARGET, win32cred.CRED_TYPE_GENERIC, 0)
+        except Exception as exc:
+            if getattr(exc, "winerror", None) != ERROR_NOT_FOUND:
+                raise
 
 
 def autostart_command(executable=None, script=None, frozen=None):
@@ -96,6 +132,8 @@ class Preferences:
         return self.values[key]
 
     def set(self, key, value):
+        if key not in DEFAULT_PREFS:
+            raise KeyError(key)
         self.values[key] = value
         if self.storage is not None:
             self.storage.setValue(key, value)
@@ -105,10 +143,20 @@ class Preferences:
         if self.storage is not None:
             self.storage.setValue("position", position)
 
+    def alert_events(self):
+        selected = self.get("alert_events").split(",")
+        return [event for event in alerts.EVENTS if event in selected]
+
 
 class PreferencesDialog(QDialog):
-    def __init__(self, parent, zh, preferences, allow_login):
+    def __init__(self, parent, zh, preferences, allow_login, monitor=None):
         super().__init__(parent)
+        self.zh = zh
+        self.preferences = preferences
+        self.monitor = monitor
+        self.bark_available = monitor is not None and allow_login
+        self.bark_busy = False
+        self.bark_saved = False
         self.setWindowTitle(tr(zh, "偏好设置", "Preferences"))
         self.setMinimumWidth(350)
         self.controls = {}
@@ -134,7 +182,7 @@ class PreferencesDialog(QDialog):
         form.addRow(tr(zh, "自动刷新", "Auto-refresh"), refresh)
         self.controls["refresh"] = refresh
         for key, wording in (("float", ("显示浮窗", "Show floating window")),
-                             ("notifications", ("作业状态通知", "Job status notifications"))):
+                             ("notifications", ("显示 Windows 作业通知", "Show Windows job notifications"))):
             check = QCheckBox(tr(zh, *wording))
             check.setChecked(preferences.get(key))
             form.addRow(check)
@@ -150,6 +198,7 @@ class PreferencesDialog(QDialog):
                 self.login = QCheckBox(tr(zh, "登录 Windows 时启动", "Start when I sign in to Windows"))
                 self.login.setChecked(self.original_login)
                 form.addRow(self.login)
+        layout.addWidget(self.alert_controls())
         buttons = QDialogButtonBox(QDialogButtonBox.StandardButton.Save | QDialogButtonBox.StandardButton.Cancel)
         buttons.button(QDialogButtonBox.StandardButton.Save).setText(tr(zh, "保存", "Save"))
         buttons.button(QDialogButtonBox.StandardButton.Cancel).setText(tr(zh, "取消", "Cancel"))
@@ -157,36 +206,151 @@ class PreferencesDialog(QDialog):
         buttons.rejected.connect(self.reject)
         layout.addWidget(buttons)
 
+    def alert_controls(self):
+        zh = self.zh
+        group = QGroupBox(tr(zh, "作业通知", "Job alerts"))
+        layout = QVBoxLayout(group)
+        layout.addWidget(label(tr(zh, "两种通知渠道的事件", "Events for both channels")))
+        grid = QGridLayout()
+        self.event_controls = {}
+        selected = self.preferences.alert_events()
+        labels = dict(alerts.LABELS, failed=("失败或中断", "Failed or interrupted"))
+        for index, event in enumerate(alerts.EVENTS):
+            check = QCheckBox(tr(zh, *labels[event]))
+            check.setChecked(event in selected)
+            grid.addWidget(check, index // 2, index % 2)
+            self.event_controls[event] = check
+        layout.addLayout(grid)
+        self.bark = QCheckBox(tr(zh, "用 Bark 发送到 iPhone", "Send to iPhone with Bark"))
+        layout.addWidget(self.bark)
+        description = label(tr(zh, "Bark 会收到作业通知正文。推送网址保存在 Windows 凭据管理器。",
+                               "Bark receives the job alert text. Windows Credential Manager stores the push URL."), quiet=True)
+        description.setWordWrap(True)
+        layout.addWidget(description)
+        self.bark_url = QLineEdit()
+        self.bark_url.setEchoMode(QLineEdit.EchoMode.Password)
+        self.bark_url.setInputMethodHints(Qt.InputMethodHint.ImhSensitiveData | Qt.InputMethodHint.ImhNoPredictiveText)
+        self.bark_url.setAccessibleName(tr(zh, "Bark 推送网址", "Bark push URL"))
+        self.bark_url.textChanged.connect(self.update_bark_controls)
+        layout.addWidget(self.bark_url)
+        row = QHBoxLayout()
+        for name, wording, action in (("save", ("保存网址", "Save URL"), self.save_bark),
+                                      ("remove", ("删除网址", "Remove URL"), self.remove_bark),
+                                      ("test", ("测试 Bark", "Test Bark"), self.test_bark)):
+            button = QPushButton(tr(zh, *wording))
+            button.setAutoDefault(False)
+            button.clicked.connect(action)
+            setattr(self, "bark_" + name, button)
+            row.addWidget(button)
+        layout.addLayout(row)
+        self.bark_feedback = label(quiet=True)
+        self.bark_feedback.setWordWrap(True)
+        self.bark_feedback.hide()
+        layout.addWidget(self.bark_feedback)
+        if self.bark_available:
+            self.monitor.bark_test_finished.connect(self.show_bark_test_result)
+            self.monitor.bark_activity_changed.connect(self.update_bark_controls)
+            try:
+                self.bark_saved = BarkCredential.read() is not None
+            except Exception:
+                self.bark_saved = None
+                self.credential_error()
+        self.bark.setChecked(self.bark_saved is not False and self.preferences.get("bark"))
+        self.update_bark_controls()
+        return group
+
+    def update_bark_controls(self):
+        enabled = self.bark_available and not self.bark_busy and self.monitor.bark_worker is None
+        editing = bool(self.bark_url.text().strip())
+        self.bark.setEnabled(enabled and bool(self.bark_saved))
+        self.bark_url.setEnabled(enabled)
+        self.bark_url.setPlaceholderText(tr(self.zh, "已保存 · 粘贴可替换", "Saved · Paste to replace") if self.bark_saved
+                                         else tr(self.zh, "粘贴 Bark 推送网址", "Paste Bark push URL"))
+        self.bark_save.setEnabled(enabled and editing)
+        self.bark_remove.setEnabled(enabled and bool(self.bark_saved))
+        self.bark_test.setEnabled(enabled and bool(self.bark_saved) and not editing)
+
+    def bark_message(self, zh, en):
+        self.bark_feedback.setText(tr(self.zh, zh, en))
+        self.bark_feedback.show()
+
+    def credential_error(self):
+        self.bark_message("无法访问 Windows 凭据管理器。", "Could not access Windows Credential Manager.")
+
+    def save_bark(self):
+        if not self.bark_save.isEnabled():
+            return
+        url = self.bark_url.text().strip()
+        if not alerts.handle({"op": "validate", "url": url})["ok"]:
+            self.bark_message("请粘贴 Bark 中完整的 HTTPS 推送网址。", "Paste the full HTTPS push URL from Bark.")
+            return
+        try:
+            BarkCredential.save(url)
+        except Exception:
+            self.credential_error()
+            return
+        self.monitor.bark_queue.clear()
+        self.bark_saved = True
+        self.bark_url.clear()
+        self.bark_message("Bark 网址已保存。", "Bark URL saved.")
+
+    def remove_bark(self):
+        if not self.bark_remove.isEnabled():
+            return
+        try:
+            BarkCredential.remove()
+        except Exception:
+            self.credential_error()
+            return
+        self.bark_saved = False
+        self.bark.setChecked(False)
+        self.monitor.bark_queue.clear()
+        self.preferences.set("bark", False)
+        self.bark_url.clear()
+        self.update_bark_controls()
+        self.bark_message("Bark 网址已删除。", "Bark URL removed.")
+
+    def test_bark(self):
+        if not self.bark_test.isEnabled():
+            return
+        self.bark_busy = self.monitor.start_bark("test")
+        self.update_bark_controls()
+        if self.bark_busy:
+            self.bark_message("正在发送测试…", "Sending test…")
+        else:
+            self.bark_message("Bark 正在发送，请稍后重试。", "Bark is busy. Try again shortly.")
+
+    def show_bark_test_result(self, ok):
+        if not self.bark_busy:
+            return
+        self.bark_busy = False
+        self.update_bark_controls()
+        if ok:
+            self.bark_message("Bark 已接收测试请求，请查看 iPhone。", "Bark accepted the test. Check your iPhone.")
+        else:
+            self.bark_message("Bark 测试发送失败，请检查已保存的网址后重试。",
+                              "Could not send the Bark test. Check the saved URL and try again.")
+
     def values(self):
         return {"language": self.controls["language"].currentData(), "theme": self.controls["theme"].currentData(),
                 "refresh": self.controls["refresh"].value(), "float": self.controls["float"].isChecked(),
-                "notifications": self.controls["notifications"].isChecked()}
+                "notifications": self.controls["notifications"].isChecked(), "bark": self.bark.isChecked(),
+                "alert_events": ",".join(event for event, check in self.event_controls.items() if check.isChecked())}
 
 
-class Transitions:
-    def __init__(self):
-        self.last = {}
+class BarkDelivery(QThread):
+    def __init__(self, parent, operation, zh, notices=None):
+        super().__init__(parent)
+        self.operation, self.zh, self.notices = operation, zh, notices
+        self.ok = False
 
-    def observe(self, jobs):
-        observed, notices = {}, []
-        counts = Counter(job_key(job) for job in jobs)
-        for job in jobs:
-            key = job_key(job)
-            if counts[key] != 1 or job["id"].startswith("@"):
-                continue
-            previous = self.last.get(key)
-            signature = (job["name"], job.get("submitted"))
-            state = state_of(job)
-            if job["state"] in ("stale", "unknown") or state == "unknown":
-                if previous is not None and previous[0] == signature:
-                    observed[key] = previous
-                continue
-            observed[key] = (signature, state)
-            if (previous is not None and previous[0] == signature and previous[1] != state and
-                    state in {"failed", "stalled", "completed", "resolved"}):
-                notices.append((job, state))
-        self.last = observed
-        return notices
+    def run(self):
+        try:
+            url = BarkCredential.read()
+            if url is not None:
+                self.ok = alerts.handle({"op": self.operation, "zh": self.zh, "url": url, "notices": self.notices})["ok"]
+        except Exception:
+            self.ok = False
 
 
 class Collection(QThread):
@@ -207,11 +371,17 @@ class Collection(QThread):
 
 
 class Monitor(QObject):
+    bark_test_finished = Signal(bool)
+    bark_activity_changed = Signal()
+
     def __init__(self, app, directory=None, demo=False, tray_enabled=True):
         super().__init__(app)
         self.app, self.directory, self.demo = app, directory, demo
         self.preferences = Preferences(None if demo else directory)
-        self.transitions = Transitions()
+        self.observed_alerts = {}
+        self.alert_error = False
+        self.bark_worker = None
+        self.bark_queue = deque()
         self.snapshot = None
         self.error = None
         self.worker = None
@@ -327,7 +497,9 @@ class Monitor(QObject):
             self.auto.stop()
             self.snapshot = demo_snapshot()
             self.error = None
-            self.transitions = Transitions()
+            self.observed_alerts = {}
+            self.alert_error = False
+            self.bark_queue.clear()
             self.apply_preferences()
             if not first_run:
                 self.run_ui(False)
@@ -341,7 +513,9 @@ class Monitor(QObject):
             self.apply_preferences()
             self.show_float(self.preferences.get("float"))
             self.auto.start()
-        self.transitions = Transitions()
+        self.observed_alerts = {}
+        self.alert_error = False
+        self.bark_queue.clear()
         self.snapshot = None
         self.error = None
         self.refresh()
@@ -352,7 +526,7 @@ class Monitor(QObject):
 
     def edit_preferences(self):
         dialog = PreferencesDialog(self.visible_parent(), self.zh, self.preferences,
-                                   allow_login=sys.platform == "win32" and not self.demo)
+                                   allow_login=sys.platform == "win32" and not self.demo, monitor=self)
         if dialog.exec() == QDialog.DialogCode.Accepted:
             if dialog.login is not None and dialog.login.isChecked() != dialog.original_login:
                 try:
@@ -361,6 +535,8 @@ class Monitor(QObject):
                     QMessageBox.warning(dialog, APP_NAME, tr(self.zh, "无法修改登录启动设置。", "Could not change the login setting."))
             for key, value in dialog.values().items():
                 self.preferences.set(key, value)
+            if not self.preferences.get("bark"):
+                self.bark_queue.clear()
             self.show_float(self.preferences.get("float"))
             self.apply_preferences()
         dialog.deleteLater()
@@ -384,27 +560,70 @@ class Monitor(QObject):
         self.worker = None
         worker.deleteLater()
         if self.closing:
-            self.app.quit()
+            if self.bark_worker is None:
+                self.app.quit()
             return
         if self.error:
             if self.snapshot is not None and self.error != "busy":
                 self.snapshot = stale_snapshot(self.snapshot)
-        else:
-            notices = self.transitions.observe(self.snapshot["jobs"])
-            if self.tray is not None and self.preferences.get("notifications") and self.tray.supportsMessages():
-                self.notify(notices)
+        elif worker.snapshot is not None:
+            self.observe_alerts(worker.snapshot)
         self.render()
 
-    def notify(self, notices):
+    def observe_alerts(self, snapshot):
+        if (self.demo or snapshot.get("demo") or snapshot.get("isDemo") or
+                not 0 <= time.time() - snapshot["updated"] <= alerts.MAX_SNAPSHOT_AGE):
+            return
+        try:
+            result = alerts.handle({"op": "observe", "snapshot": snapshot, "previous": self.observed_alerts,
+                                    "events": self.preferences.alert_events(), "zh": self.zh})
+            self.observed_alerts = result["previous"]
+            notices = result["notices"]
+        except Exception:
+            self.alert_error = True
+            return
+        self.alert_error = False
         if not notices:
             return
+        if self.preferences.get("bark") and not self.start_bark("send", notices):
+            self.bark_queue.append(notices)
+        if self.tray is not None and self.preferences.get("notifications") and self.tray.supportsMessages():
+            self.notify(notices)
+
+    def start_bark(self, operation, notices=None):
+        if self.demo or self.closing or self.bark_worker is not None:
+            return False
+        self.bark_worker = BarkDelivery(self, operation, self.zh, notices)
+        self.bark_worker.finished.connect(self.bark_finished)
+        self.bark_worker.start()
+        self.bark_activity_changed.emit()
+        return True
+
+    def bark_finished(self):
+        worker = self.bark_worker
+        self.bark_worker = None
+        worker.deleteLater()
+        if worker.operation == "test":
+            self.bark_test_finished.emit(worker.ok)
+        if self.closing:
+            if self.worker is None:
+                self.app.quit()
+        elif self.demo or not self.preferences.get("bark"):
+            self.bark_queue.clear()
+        elif self.bark_queue:
+            self.start_bark("send", self.bark_queue.popleft())
+        self.bark_activity_changed.emit()
+
+    def notify(self, notices):
         zh = self.zh
-        message = "\n".join(f"{job['host']} / {job['id']} · {state_label(state, zh)}" for job, state in notices[:3])
+        title = notices[0]["title"] if len(notices) == 1 else tr(zh, "ClusterETA · 作业状态更新", "ClusterETA · Job updates")
+        message = notices[0]["body"] if len(notices) == 1 else "\n".join(
+            f"{notice['title'].removeprefix('ClusterETA · ')} · {notice['body']}" for notice in notices[:3])
         if len(notices) > 3:
             message += tr(zh, f"\n另有 {len(notices) - 3} 项", f"\n{len(notices) - 3} more")
-        icon = (QSystemTrayIcon.MessageIcon.Warning if any(state in {"failed", "stalled"} for _, state in notices)
+        icon = (QSystemTrayIcon.MessageIcon.Warning if any(notice["level"] == "warning" for notice in notices)
                 else QSystemTrayIcon.MessageIcon.Information)
-        self.tray.showMessage(tr(zh, "ClusterETA · 作业状态更新", "ClusterETA · Job updates"), message, icon)
+        self.tray.showMessage(title, message, icon)
 
     def open_details(self):
         self.details.showNormal()
@@ -455,7 +674,7 @@ class Monitor(QObject):
         if self.setup_open:
             return
         self.auto.stop()
-        if self.worker is not None:
+        if self.worker is not None or self.bark_worker is not None:
             self.closing = True
             self.render()
         else:
@@ -464,14 +683,16 @@ class Monitor(QObject):
     def error_text(self):
         zh = self.zh
         if self.closing:
-            return tr(zh, "正在等待本次采集结束后退出。", "Waiting for this refresh to finish before quitting.")
+            return tr(zh, "等待当前操作结束后退出。", "Waiting for the current operation to finish before quitting.")
         messages = {
             "busy": ("另一采集器正在刷新，稍后重试。", "Another collector is refreshing. Try again shortly."),
             "config": ("配置无法读取，请检查集群设置。", "Configuration unavailable. Check cluster setup."),
             "cache": ("无法读取上次记录，请刷新。", "Last saved records could not be read. Refresh to try again."),
             "collection": ("采集失败 · 保留上次记录。", "Refresh failed · Last known data retained."),
         }
-        return tr(zh, *messages[self.error]) if self.error in messages else ""
+        if self.error in messages:
+            return tr(zh, *messages[self.error])
+        return tr(zh, "无法检查作业通知。", "Job alerts could not be checked.") if self.alert_error else ""
 
     def render(self):
         now = time.time()

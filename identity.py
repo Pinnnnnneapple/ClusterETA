@@ -32,10 +32,16 @@ def _project_rules(name, host):
 
 
 def label(row, host):
+    for key in ("notifyProject", "notifyPurpose", "notifyTerminalVerified", "notifyOriginalAttempt"):
+        row.pop(key, None)
     name = row["name"]
     if row["id"].startswith("@"):
         row["project"] = row["host"] if "简报" in row.get("note", "") else name
         row["purpose"] = name if row["project"] != name else "实验总进度"
+        configured = [campaign["name"] for campaign in host.get("campaigns", [])
+                      if row["id"] == "@" + campaign["name"] and name == campaign["name"]]
+        if len(configured) == 1:
+            row["notifyProject"] = configured[0]
         return
     rules = _project_rules(name, host)
     tokens = re.split(r"[_.-]+", name)
@@ -44,6 +50,7 @@ def label(row, host):
             return
         rule = rules[0]
         row["project"] = rule["project"]
+        row["notifyProject"] = rule["project"]
         purposes = rule.get("purposes", {})
         names = (name,)
         if host.get("scheduler") == "lsf" and rule.get("normalizeLsfArrays") is True:
@@ -52,10 +59,12 @@ def label(row, host):
             for key, value in purposes.items():
                 if candidate.lower() == key.lower():
                     row["purpose"] = value
+                    row["notifyPurpose"] = value
                     return
         if rule.get("defaultPurpose") and rule.get("purposePattern"):
             if re.fullmatch(rule["purposePattern"], name):
                 row["purpose"] = rule["defaultPurpose"]
+                row["notifyPurpose"] = rule["defaultPurpose"]
                 return
     else:
         cwd = PurePosixPath(row.get("cwd") or "/")
@@ -64,6 +73,9 @@ def label(row, host):
             row["project"] = cwd.name
         elif len(tokens) > 1 and tokens[0].lower() not in PURPOSES and tokens[0].isalpha():
             row["project"] = tokens[0]
+        cycle = host.get("cycles", {}).get(row["id"])
+        if cycle and name == cycle["name"]:
+            row["notifyProject"] = cycle["group"]
     for t in tokens:
         if t.lower() in PURPOSES:
             row["purpose"] = PURPOSES[t.lower()]
@@ -221,6 +233,8 @@ def link_groups(rows, host):
             projects = explicit or inferred
             parent = dict(id=parent_id, host=host["name"], name=name, state=state, role="group",
                           project=next(iter(projects)) if len(projects) == 1 else name, purpose="作业组")
+            if parent_id not in auto_parents:
+                parent["notifyProject"] = next(iter(explicit)) if explicit else name
             rows.append(parent)
         for row, role, index in members:
             row.update(parentId=parent_id, role=role)

@@ -72,6 +72,25 @@ COLUMNS = (
     ("作业 ID", "Job ID"), ("进度", "Progress"), ("预计剩余", "ETA"),
 )
 RUNNING, QUEUED, ATTENTION = ("运行中", "Running"), ("排队中", "Queued"), ("需关注", "Attention")
+ETA_SOURCES = {
+    "live": ("实时进度", "Live progress"),
+    "history": ("历史记录", "Past runs"),
+    "combined": ("实时进度和历史记录", "Live progress and past runs"),
+}
+ETA_REASONS = {
+    "queued": ("开始运行后才能估算", "Estimate available after the job starts"),
+    "paused": ("作业已暂停", "The job is paused"),
+    "stalled": ("进度停滞", "Progress has stalled"),
+    "stale": ("作业状态已过期", "The job status is out of date"),
+    "inactive": ("当前作业状态无法估算", "The current job state does not support an estimate"),
+    "controller": ("主控任务没有独立计算进度", "The controller has no separate compute progress"),
+    "invalid_progress": ("进度记录不一致", "Progress records are inconsistent"),
+    "stale_progress": ("进度记录已过期", "The progress record is out of date"),
+    "insufficient_samples": ("可比的作业历史记录不足", "Too few comparable past runs"),
+    "beyond_history": ("已运行时间超出可比历史记录", "Elapsed time exceeds comparable past runs"),
+    "missing_progress": ("缺少可用的进度记录", "No usable progress record"),
+    "expired": ("等待更新估算", "Waiting for a new estimate"),
+}
 
 
 def tr(zh, chinese, english):
@@ -147,7 +166,7 @@ def parse_snapshot(data):
 def stale_snapshot(snapshot):
     jobs = []
     for job in snapshot["jobs"]:
-        row = dict(job, state="stale", eta=None, eta_spread=None)
+        row = dict(job, state="stale", eta=None, eta_spread=None, etaSource=None, etaReason="stale")
         if job["id"].startswith("bg-") and str(job.get("resolvedBy") or "").startswith("bg-"):
             row.pop("resolvedBy", None)
             if isinstance(row.get("note"), str):
@@ -181,6 +200,43 @@ def duration(seconds, zh):
     if hours:
         return tr(zh, f"{hours} 小时 {minutes} 分钟", f"{hours}h {minutes}m")
     return tr(zh, f"{minutes} 分钟", f"{minutes} min") if minutes else tr(zh, "<1 分钟", "<1 min")
+
+
+def estimate_details(job, eta, age, zh):
+    if eta is not None:
+        source = job.get("etaSource")
+        parts = [tr(zh, *ETA_SOURCES[source])] if isinstance(source, str) and source in ETA_SOURCES else []
+        spread = job.get("eta_spread")
+        if isinstance(spread, list) and len(spread) == 2:
+            lower, upper = (number(value) for value in spread)
+            if lower is not None and upper is not None and 0 <= lower < upper < 1_000_000_000 and age < upper:
+                start = duration(lower - age, zh) if lower > age else "0"
+                end = duration(upper - age, zh)
+                parts.append(tr(zh, f"范围 {start}–{end}", f"Range {start}–{end}"))
+        return " · ".join(parts)
+
+    state = state_of(job)
+    if state in {"completed", "failed", "resolved"}:
+        return ""
+    reason = job.get("etaReason")
+    if job["state"] == "stale" or not 0 <= age <= FRESH_SECONDS:
+        reason = "stale"
+    elif job.get("role") == "controller":
+        reason = "controller"
+    elif state != "running":
+        reason = state if state in ETA_REASONS else "inactive"
+    if reason == "insufficient_samples" and is_group(job):
+        text = tr(zh, "可比的整组历史记录不足", "Too few comparable runs for the whole group")
+    elif reason == "insufficient_samples" and job.get("progressBasis") == "wrf":
+        text = tr(zh, "实时估算需至少 3 条近期进度记录，覆盖 30 分钟",
+                  "Live estimates need at least 3 recent progress records spanning 30 min")
+    elif isinstance(reason, str) and reason in ETA_REASONS:
+        text = tr(zh, *ETA_REASONS[reason])
+    elif (previous := number(job.get("eta"))) is not None and 0 < previous <= age:
+        text = tr(zh, *ETA_REASONS["expired"])
+    else:
+        text = tr(zh, "缺少估算所需的数据", "Not enough data for an estimate")
+    return tr(zh, "剩余未知", "ETA unknown") + " · " + text
 
 
 def diagnostic(text, zh):
@@ -238,6 +294,8 @@ def job_title(job, zh, demo):
 def notes_for(job, zh, has_eta):
     notes = job.get("note")
     parts = re.split(r" · |。", notes) if isinstance(notes, str) else []
+    if job.get("eta_spread"):
+        parts = [part for part in parts if not re.fullmatch(r"范围 [0-9]+–[0-9]+ 分钟", part)]
     if not has_eta:
         parts = [part for part in parts if not (
             part in {"可能超时", "预计耗时超过申请时限"} or
@@ -253,7 +311,11 @@ def unit_label(job, zh):
     return tr(zh, f"单元 #{unit}", f"Unit #{unit}") if type(unit) is int else ""
 
 
-def group_lines(job, children, zh, updated, now, max_units):
+def running_members(children):
+    return [child for child in children if not child["id"].startswith("@") and state_of(child) == "running"]
+
+
+def group_lines(job, children, zh, updated, now, max_units, *, compact=False):
     lines = []
     generation, generations = number(job.get("generation")), number(job.get("generations"))
     gen_done, gen_size = number(job.get("generationDone")), number(job.get("generationSize"))
@@ -280,16 +342,34 @@ def group_lines(job, children, zh, updated, now, max_units):
             counts.append(f"{tr(zh, *names)} {computed:.1%}")
     eta = remaining(job, updated, now)
     if eta is not None:
-        counts.append(tr(zh, "整组剩余", "Group ETA") + " " + duration(eta, zh))
+        group_eta = tr(zh, "整组剩余", "Group ETA") + " " + duration(eta, zh)
+        if compact:
+            source = job.get("etaSource")
+            if isinstance(source, str) and source in ETA_SOURCES:
+                group_eta += " · " + tr(zh, *ETA_SOURCES[source])
     if counts:
         lines.append(" · ".join(counts))
+    if eta is not None:
+        lines.append(group_eta)
+
+    running_jobs = running_members(children)
+    controllers_running = sum(child.get("role") == "controller" for child in running_jobs)
+    workers_running = sum(child.get("role") == "worker" for child in running_jobs)
+    others_running = len(running_jobs) - controllers_running - workers_running
+    if running_jobs:
+        roles = []
+        for count, names in ((controllers_running, ("主控", "controller", "controllers")),
+                             (workers_running, ("计算", "worker", "workers")),
+                             (others_running, ("其他", "other", "other"))):
+            if count:
+                roles.append(f"{count} {tr(zh, names[0], names[1] if count == 1 else names[2])}")
+        lines.append(" · ".join(roles))
 
     workers = [child for child in children if child.get("role") == "worker"]
     if workers:
         states = [state_of(child) for child in workers]
-        running, queued, failed = (states.count(state) for state in ("running", "queued", "failed"))
-        lines.append(tr(zh, f"{running} 运行 · {queued} 排队 · {failed} 失败",
-                        f"{running} running · {queued} queued · {failed} failed"))
+        queued, failed = states.count("queued"), states.count("failed")
+        lines.append(tr(zh, f"{queued} 排队 · {failed} 失败", f"{queued} queued · {failed} failed"))
     alerts = sum(attention(child) and state_of(child) != "failed" for child in workers)
     alerts += sum(attention(child) for child in children if child.get("role") not in ("worker", "controller"))
     controllers = sorted({state_of(child) for child in children if child.get("role") == "controller"},
@@ -375,6 +455,17 @@ def label(text="", **properties):
 
 def tooltip(text):
     return "<qt>" + escape(text).replace("\n", "<br>") + "</qt>" if text else ""
+
+
+def set_float_text(widget, text):
+    widget.setToolTip(tooltip(text))
+    metrics = widget.fontMetrics()
+    width = 278
+    trimmed = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+    while metrics.horizontalAdvance(trimmed) > 278 and width > 0:
+        width -= 1
+        trimmed = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
+    widget.setText(trimmed)
 
 
 def natural_key(value):
@@ -745,11 +836,13 @@ class Details(QWidget):
             parts[1] += f" ({done:g}/{total:g})"
         if is_group(job):
             lines = group_lines(job, self.model.children.get(job_key(job), ()), zh, self.model.updated, self.model.now, 2)
-            self.job_metrics.setText("\n".join([parts[0], *lines]))
+            metrics = "\n".join([parts[0], *lines])
         elif job.get("role") == "controller":
-            self.job_metrics.setText(" · ".join((tr(zh, "控制器", "Controller"), parts[0])))
+            metrics = " · ".join((tr(zh, "控制器", "Controller"), parts[0]))
         else:
-            self.job_metrics.setText("   ·   ".join(filter(None, [unit_label(job, zh), *parts])))
+            metrics = "   ·   ".join(filter(None, [unit_label(job, zh), *(parts if eta is not None else parts[:2])]))
+        estimate = estimate_details(job, eta, self.model.now - self.model.updated, zh)
+        self.job_metrics.setText("\n".join(filter(None, (metrics, estimate))))
         notes = [notes_for(job, zh, eta is not None)]
         if job.get("resolvedBy"):
             if job.get("state") == "resolved" and job["id"].startswith("bg-") and str(job["resolvedBy"]).startswith("bg-"):
@@ -860,9 +953,10 @@ class FloatWindow(QWidget):
         self.close_button.setAccessibleName(tr(zh, "隐藏浮窗", "Hide float"))
         self.handle.setToolTip(tr(zh, "拖动移动浮窗", "Drag to move the floating window"))
         jobs = snapshot["jobs"] if snapshot else []
+        actual_jobs = [job for job in jobs if not job["id"].startswith("@")]
         demo = bool(snapshot and snapshot.get("demo"))
         failures = len(snapshot["errors"]) if snapshot else 0
-        alerts = sum(attention(job) and not job["id"].startswith("@") for job in jobs)
+        alerts = sum(attention(job) for job in actual_jobs)
         if demo:
             summary = tr(zh, "离线演示", "Offline demo")
         elif failures or error:
@@ -870,7 +964,7 @@ class FloatWindow(QWidget):
         elif not jobs:
             summary = tr(zh, "暂无作业", "No jobs to show")
         else:
-            summary = tr(zh, f"{len(jobs)} 条记录 · {alerts} 项需关注", f"{len(jobs)} records · {alerts} need attention")
+            summary = tr(zh, f"{len(actual_jobs)} 项作业 · {alerts} 项需关注", f"{len(actual_jobs)} jobs · {alerts} need attention")
         self.summary.setText(summary)
         updated = snapshot["updated"] if snapshot else now
         roots, children = partition_jobs(jobs)
@@ -889,13 +983,15 @@ class FloatWindow(QWidget):
             if row >= len(candidates):
                 continue
             _, job, members = candidates[row]
-            title = job_title(job, zh, demo)
-            name.setToolTip(tooltip(title))
-            name.setText(name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 278))
+            set_float_text(name, job_title(job, zh, demo))
             eta, progress = remaining(job, updated, now), fraction(job)
             parts = [job["host"], state_label(state_of(job), zh)]
             if is_group(job):
-                text = "\n".join(group_lines(job, members, zh, updated, now, 1))
+                running = len(running_members(members))
+                if running:
+                    badge = tr(zh, f"运行 ×{running}", f"Running ×{running}")
+                    parts = [badge, job["host"]] if state_of(job) == "running" else [badge, *parts]
+                text = "\n".join(group_lines(job, members, zh, updated, now, 1, compact=True))
                 group_info.setText(text)
                 group_info.setToolTip(tooltip(text))
                 group_info.setVisible(bool(text))
@@ -905,9 +1001,7 @@ class FloatWindow(QWidget):
                     parts.append(duration(eta, zh))
                 if progress is not None:
                     parts.append(f"{progress:.0%}")
-            text = " · ".join(parts)
-            status.setToolTip(tooltip(text))
-            status.setText(status.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 278))
+            set_float_text(status, " · ".join(parts))
             bar.setVisible(progress is not None)
             if progress is not None:
                 bar.setValue(round(progress * 1000))

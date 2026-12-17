@@ -12,12 +12,37 @@ RUN_RETENTION_SECONDS = 90 * 24 * 60 * 60
 MAX_RATE_SAMPLES = 8
 MAX_SUCCESS_SAMPLES = 30
 TERMINAL_STATES = {"completed", "failed"}
+ETA_FIELDS = ("eta", "eta_samples", "eta_spread", "etaSource", "etaReason")
+NONRUNNING_REASONS = {
+    "queued": "queued", "paused": "paused", "stalled": "stalled", "stale": "stale",
+    "completed": "completed", "failed": "failed",
+}
 
 
 def _number(value):
-    if type(value) in (int, float) and math.isfinite(value):
+    if type(value) in (int, float) and -1e100 < value < 1e100:
         return value
     return None
+
+
+def clear_eta(job):
+    for key in ETA_FIELDS:
+        job.pop(key, None)
+
+
+def no_eta(job, reason="missing_progress"):
+    clear_eta(job)
+    job["etaReason"] = reason if job["state"] == "running" else NONRUNNING_REASONS.get(
+        job["state"], "inactive")
+
+
+def set_eta(job, remaining, source, count=None, bounds=None):
+    clear_eta(job)
+    job.update(eta=max(1, round(remaining)), etaSource=source)
+    if count is not None:
+        job["eta_samples"] = count
+    if bounds is not None:
+        job["eta_spread"] = [max(1, round(value)) for value in bounds]
 
 
 def _key(*parts):
@@ -69,9 +94,16 @@ def _estimate_rate(samples, now, done, total):
     rate = median(rates)
     if rate <= 0:
         return None
-    remaining = (total - done) / rate - (now - samples[-1][0])
+    age = now - samples[-1][0]
+    remaining = (total - done) / rate - age
     if math.isfinite(remaining) and remaining > 0:
-        return max(1, round(remaining))
+        bounds = None
+        if min(rates) > 0:
+            low = max(1, (total - done) / max(rates) - age)
+            high = (total - done) / min(rates) - age
+            if math.isfinite(high) and round(high) > round(low):
+                bounds = [low, high]
+        return remaining, len(rates), bounds
     return None
 
 
@@ -80,12 +112,11 @@ def _estimate_from_history(job, successful, elapsed):
     if key is None or elapsed is None:
         return None
     remaining = [duration - elapsed for duration in successful.get(key, [])
-                 if duration > elapsed]
+                 if _number(duration) is not None and duration > elapsed]
     if len(remaining) < 3:
         return None
-    job["eta_samples"] = len(remaining)
-    job["eta_spread"] = [max(1, round(min(remaining))), max(1, round(max(remaining)))]
-    return max(1, round(median(remaining)))
+    set_eta(job, median(remaining), "history", len(remaining), (min(remaining), max(remaining)))
+    return job["eta"]
 
 
 def _record_completion(run, job, successful, elapsed, stamp, now):
@@ -112,7 +143,8 @@ def _record_completion(run, job, successful, elapsed, stamp, now):
 
 
 def _enrich_job(job, run, successful, now):
-    for key in ("progress", "eta", "eta_samples", "eta_spread", "note"):
+    clear_eta(job)
+    for key in ("progress", "note"):
         job.pop(key, None)
 
     state = job["state"]
@@ -157,18 +189,24 @@ def _enrich_job(job, run, successful, now):
     if state == "paused" or (wrf and state != "running"):
         _reset_progress(run)
     if state != "running":
+        no_eta(job)
         return
 
     note = None
     eta = None
-    source = "progress"
+    source = "live"
+    reason = "invalid_progress" if job.get("done") is not None or job.get("total") is not None else "missing_progress"
     if has_progress and stamp is None:
         note = "进度记录缺少时间"
+        reason = "invalid_progress"
     elif has_progress and stamp > now:
         note = "进度记录晚于当前时间"
+        reason = "invalid_progress"
     elif has_progress and now - stamp > FRESH_SECONDS:
         note = "进度记录已过期"
+        reason = "stale_progress"
     elif has_progress:
+        reason = "completed" if done == total else "insufficient_samples"
         if wrf and run.get("samples") and stamp - run["samples"][-1][0] > FRESH_SECONDS:
             _reset_progress(run)
         note = _record_progress(run, stamp, done, total)
@@ -177,11 +215,18 @@ def _enrich_job(job, run, successful, now):
             if run["flat_count"] >= 3 and flat_seconds >= STALL_SECONDS:
                 job["state"] = "stalled"
                 job["note"] = f"已连续 {flat_seconds // 60:.0f} 分钟观察到进度未变"
+                no_eta(job)
                 return
             samples = run["samples"]
             if wrf:
                 samples = [sample for sample in samples if now - sample[0] <= FRESH_SECONDS]
-            eta = _estimate_rate(samples, now, done, total)
+            estimate = _estimate_rate(samples, now, done, total)
+            if estimate is not None:
+                remaining, count, bounds = estimate
+                set_eta(job, remaining, "live", count, bounds)
+                eta = job["eta"]
+        elif note is not None:
+            reason = "invalid_progress"
 
     if wrf and (note or not has_progress):
         _reset_progress(run)
@@ -192,12 +237,19 @@ def _enrich_job(job, run, successful, now):
         if eta is not None:
             history_note = f"按 {job['eta_samples']} 次同类成功记录估计"
             note = f"{note}。{history_note}" if note else history_note
+        elif (_comparison_key(job) is not None and elapsed is not None and
+              len(successful.get(_comparison_key(job), ())) >= 3 and reason == "missing_progress"):
+            reason = "beyond_history"
 
     if note:
         job["note"] = note
     if eta is not None:
-        job["eta"] = eta
-        run["prediction"] = {"at": now, "eta": eta, "elapsed": elapsed, "source": source}
+        run["prediction"] = {
+            "at": now, "eta": eta, "elapsed": elapsed,
+            "source": "progress" if source == "live" else source,
+        }
+    else:
+        no_eta(job, reason)
 
 
 def reset_wrf_samples(history):

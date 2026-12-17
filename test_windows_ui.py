@@ -2,12 +2,13 @@
 
 import json
 import os
+import sys
 import tempfile
 import threading
 import time
 import unittest
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
@@ -20,8 +21,9 @@ except (ImportError, OSError) as exc:
     raise unittest.SkipTest("PySide6 Essentials is not installed") from exc
 
 from demo import demo_snapshot
-from win_views import current_snapshot, remaining, stale_snapshot, state_of
-from windows_app import Monitor, Preferences, Transitions, autostart_command, smoke_test
+import alerts
+from win_views import current_snapshot, estimate_details, remaining, stale_snapshot, state_of
+from windows_app import BARK_TARGET, Monitor, Preferences, PreferencesDialog, autostart_command, smoke_test
 
 
 def grouped_snapshot(now):
@@ -55,6 +57,9 @@ class WindowsUI(unittest.TestCase):
         monitor.auto.stop()
         if monitor.worker is not None:
             monitor.worker.wait(3000)
+            self.app.processEvents()
+        if monitor.bark_worker is not None:
+            monitor.bark_worker.wait(3000)
             self.app.processEvents()
         monitor.details.hide()
         monitor.floating.hide()
@@ -183,12 +188,13 @@ class WindowsUI(unittest.TestCase):
         floating.show()
         floating.render(snapshot, False, False, "", now + 61)
         self.app.processEvents()
-        card, title, _, bar, summary = floating.rows[0]
+        card, title, status, bar, summary = floating.rows[0]
         self.assertTrue(card.isVisible())
         self.assert_float_title(title, "Sensitivity batch", "Sensitivity batch · Wind study")
+        self.assertEqual(status.text(), "Running ×3 · Orion")
         self.assertEqual(bar.value(), 444)
         for phrase in ("Gen 2/3 · This gen 4/12", "Computed 16/36 (44.4%) · Accepted 15/36",
-                       "2 running · 1 queued · 1 failed", "1 need attention", "Controller Running",
+                       "1 controller · 2 workers", "1 queued · 1 failed", "1 need attention", "Controller Running",
                        "Unit #3 · WRF 37% · ETA 10 min", "1 more unit running"):
             self.assertIn(phrase, summary.text())
         self.assertEqual(floating.width(), 335)
@@ -213,6 +219,57 @@ class WindowsUI(unittest.TestCase):
         self.assertIn("控制器 状态过期", summary.text())
         self.assertNotIn("单元 #3", summary.text())
         self.assertNotIn("剩余", summary.text())
+
+    def test_float_counts_unindexed_and_other_running_members(self):
+        monitor = self.monitor()
+        now = time.time()
+        snapshot = grouped_snapshot(now)
+        original = snapshot["jobs"][0]
+        snapshot["jobs"][-1].update(eta=1800, etaSource="history")
+        snapshot["jobs"].extend((dict(original, id="107", unitIndex=None),
+                                 dict(original, id="108", role=None, unitIndex=None),
+                                 dict(original, id="@summary", role=None, unitIndex=None)))
+        monitor.floating.render(snapshot, True, False, "", now)
+        _, _, status, _, summary = monitor.floating.rows[0]
+        self.assertEqual(status.text(), "运行 ×5 · Orion")
+        self.assertIn("9 项作业", monitor.floating.summary.text())
+        self.assertIn("1 主控 · 3 计算 · 1 其他", summary.text())
+        self.assertIn("另有 1 个单元运行中", summary.text())
+        self.assertIn("整组剩余 30 分钟 · 历史记录", summary.text())
+        self.assertIn("单元 #3", summary.text())
+
+    def test_float_title_elides_long_mixed_script_text(self):
+        monitor = self.monitor()
+        now = time.time()
+        snapshot = grouped_snapshot(now)
+        parent = snapshot["jobs"][-1]
+        parent["name"] = "Sensitivity 敏感性 🌦 " * 20
+        monitor.floating.render(snapshot, False, False, "", now)
+        self.assert_float_title(monitor.floating.rows[0][1], "Sensitivity", f"{parent['name'].strip()} · Wind study")
+
+    def test_estimate_sources_countdown_range_and_unknown_reasons(self):
+        monitor = self.monitor()
+        now = time.time()
+        snapshot = grouped_snapshot(now)
+        job = snapshot["jobs"][0]
+        job.update(etaSource="combined", eta_spread=[40, 1200], note="范围 0–20 分钟")
+        monitor.details.render(snapshot, False, False, False, "", False, now + 60)
+        monitor.details.search.setText("unlisted worker")
+        child = monitor.details.proxy.mapFromSource(monitor.details.model.index_for(("Orion", "102")))
+        monitor.details.table.setCurrentIndex(child)
+        self.assertIn("ETA 11 min", monitor.details.job_metrics.text())
+        self.assertIn("Live progress and past runs · Range 0–19 min", monitor.details.job_metrics.text())
+        self.assertNotIn("Range", monitor.details.job_notes.text())
+        self.assertEqual(estimate_details(dict(job, etaSource="live"), 660, 60, True), "实时进度 · 范围 0–19 分钟")
+        self.assertEqual(estimate_details(dict(job, etaSource="history", eta_spread=[20, 10]), 660, 60, False), "Past runs")
+        self.assertEqual(estimate_details(dict(job, etaSource=["live"], eta_spread=[True, 10]), 660, 0, False), "")
+        insufficient = dict(job, eta=None, etaReason="insufficient_samples")
+        self.assertIn("3 recent progress records spanning 30 min", estimate_details(insufficient, None, 0, False))
+        group = dict(snapshot["jobs"][-1], etaReason="insufficient_samples")
+        self.assertIn("可比的整组历史记录不足", estimate_details(group, None, 0, True))
+        self.assertIn("has no separate compute progress", estimate_details(dict(job, role="controller"), None, 0, False))
+        stale = stale_snapshot(snapshot)["jobs"][0]
+        self.assertEqual(estimate_details(stale, None, 0, False), "ETA unknown · The job status is out of date")
 
     def test_array_titles_include_base_id_and_campaign_notes_translate(self):
         monitor = self.monitor()
@@ -247,7 +304,7 @@ class WindowsUI(unittest.TestCase):
                 self.assertTrue(monitor.start())
                 refresh.assert_called_once()
             self.assertEqual(monitor.auto.interval(), 600_000)
-            self.assertEqual(monitor.transitions.last, {})
+            self.assertEqual(monitor.observed_alerts, {})
             self.assertFalse(any(job.get("eta") for job in monitor.snapshot["jobs"]))
             self.assertEqual(state_of(monitor.snapshot["jobs"][4]), "resolved")
             self.assertEqual(monitor.snapshot["jobs"][0]["progress"], 0.78)
@@ -308,20 +365,104 @@ class WindowsUI(unittest.TestCase):
         self.assertNotIn("retry", details.job_notes.text())
         self.assertNotIn("verified", details.job_notes.text().lower())
 
-    def test_state_transitions_are_based_only_on_observed_jobs(self):
-        row = {"host": "Orion", "id": "41", "submitted": 111, "name": "sample", "state": "running"}
-        observer = Transitions()
-        self.assertEqual(observer.observe([dict(row, state="stale")]), [])
-        self.assertEqual(observer.observe([row]), [])
-        self.assertEqual(observer.observe([dict(row, state="stale")]), [])
-        failure = dict(row, state="failed")
-        self.assertEqual(observer.observe([failure]), [(failure, "failed")])
-        self.assertEqual(observer.observe([failure]), [])
-        retry = dict(failure, resolvedBy="42")
-        self.assertEqual(observer.observe([retry]), [(retry, "resolved")])
-        self.assertEqual(observer.observe([dict(failure, submitted=112)]), [])
-        self.assertEqual(observer.observe([]), [])
-        self.assertEqual(observer.observe([failure]), [])
+    def test_shared_alert_observation_routes_native_and_bark_independently(self):
+        monitor = self.monitor()
+        monitor.preferences.set("language", "en")
+        now = time.time() - 10
+        base = {"host": "Orion", "id": "41", "submitted": now - 600, "name": "sample", "state": "running",
+                "notifyProject": "Wind study"}
+        tray = Mock()
+        requests = []
+        owner = threading.get_ident()
+        real_handle = alerts.handle
+
+        def handle(request):
+            if request["op"] == "send":
+                requests.append((request, threading.get_ident()))
+                return {"ok": True}
+            return real_handle(request)
+
+        with patch.object(monitor, "tray", tray), patch("windows_app.BarkCredential.read", return_value="mock"), patch(
+                "windows_app.alerts.handle", side_effect=handle):
+            monitor.observe_alerts({"updated": now, "jobs": [base]})
+            monitor.observe_alerts({"updated": now + 1, "jobs": [dict(base, state="failed")]})
+            tray.showMessage.assert_called_once()
+            self.assertEqual(tray.showMessage.call_args.args[:2], ("ClusterETA · Wind study", "Failed"))
+            self.assertIsNone(monitor.bark_worker)
+            monitor.preferences.set("bark", True)
+            monitor.preferences.set("notifications", False)
+            recovered = dict(base, state="resolved", resolvedBy="42")
+            monitor.observe_alerts({"updated": now + 2, "jobs": [recovered]})
+            worker = monitor.bark_worker
+            self.assertIsNotNone(worker)
+            self.assertTrue(worker.wait(3000))
+            self.app.processEvents()
+            self.assertIsNone(monitor.bark_worker)
+            tray.showMessage.assert_called_once()
+            self.assertEqual(len(requests), 1)
+            self.assertNotEqual(requests[0][1], owner)
+            self.assertEqual(requests[0][0]["notices"][0]["body"], "Recovery verified")
+
+    def test_demo_and_expired_snapshots_are_never_observed(self):
+        monitor = self.monitor()
+        snapshot = demo_snapshot()
+        with patch("windows_app.alerts.handle") as handle:
+            monitor.observe_alerts(snapshot)
+            monitor.observe_alerts(dict(snapshot, demo=False, updated=time.time() - 3600))
+            monitor.demo = True
+            monitor.observe_alerts(dict(snapshot, demo=False))
+            self.assertFalse(monitor.start_bark("test"))
+            handle.assert_not_called()
+
+    def test_bark_settings_use_masked_entry_credential_storage_and_explicit_test(self):
+        url = "https://example.invalid/MockDeviceKey"
+        win32cred = Mock(CRED_TYPE_GENERIC=1, CRED_PERSIST_LOCAL_MACHINE=2)
+        missing = OSError("missing")
+        missing.winerror = 1168
+        win32cred.CredRead.side_effect = [missing, {"CredentialBlob": url.encode("utf-16-le")}]
+        real_handle = alerts.handle
+        with tempfile.TemporaryDirectory() as folder, patch.dict(sys.modules, {"win32cred": win32cred}), patch(
+                "windows_app.login_enabled", return_value=False), patch("windows_app.alerts.handle") as handle:
+            monitor = self.monitor(Path(folder))
+            handle.side_effect = lambda request: {"ok": True} if request["op"] == "test" else real_handle(request)
+            dialog = PreferencesDialog(None, False, monitor.preferences, allow_login=True, monitor=monitor)
+            self.addCleanup(dialog.deleteLater)
+            self.assertFalse(dialog.bark.isChecked())
+            self.assertFalse(dialog.bark_test.isEnabled())
+            dialog.bark_url.setText("http://example.invalid/MockDeviceKey")
+            dialog.bark_save.click()
+            win32cred.CredWrite.assert_not_called()
+            dialog.bark_url.setText(url)
+            self.assertNotIn("MockDeviceKey", dialog.bark_url.displayText())
+            monitor.bark_queue.append([{"title": "A queued alert"}])
+            dialog.bark_save.click()
+            self.assertFalse(monitor.bark_queue)
+            self.assertEqual(dialog.bark_url.text(), "")
+            credential, flags = win32cred.CredWrite.call_args.args
+            self.assertEqual((credential["TargetName"], credential["CredentialBlob"], flags),
+                             (BARK_TARGET, url, 0))
+            self.assertTrue(dialog.bark_test.isEnabled())
+            self.assertFalse(dialog.bark.isChecked())
+            dialog.bark_test.click()
+            self.assertFalse(dialog.bark_url.isEnabled())
+            self.assertFalse(dialog.bark_remove.isEnabled())
+            self.assertTrue(monitor.bark_worker.wait(3000))
+            self.app.processEvents()
+            self.assertIn("accepted the test", dialog.bark_feedback.text())
+            self.assertEqual(handle.call_args.args[0]["url"], url)
+            dialog.bark.setChecked(True)
+            dialog.event_controls["queued"].setChecked(True)
+            dialog.event_controls["completed"].setChecked(False)
+            for key, value in dialog.values().items():
+                monitor.preferences.set(key, value)
+            monitor.preferences.storage.sync()
+            self.assertIn("queued", monitor.preferences.alert_events())
+            self.assertNotIn("completed", monitor.preferences.alert_events())
+            self.assertNotIn("MockDeviceKey", (Path(folder) / "windows-ui.ini").read_text(encoding="utf-8"))
+            dialog.bark_remove.click()
+            win32cred.CredDelete.assert_called_once_with(BARK_TARGET, win32cred.CRED_TYPE_GENERIC, 0)
+            self.assertFalse(monitor.preferences.get("bark"))
+            self.assertFalse(dialog.bark_test.isEnabled())
 
     def test_unusable_forecasts_are_hidden(self):
         now = time.time()

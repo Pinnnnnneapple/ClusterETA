@@ -3,6 +3,7 @@ import concurrent.futures
 import copy
 import datetime
 import errno
+import hashlib
 import json
 import math
 import os
@@ -11,11 +12,15 @@ import statistics
 import subprocess
 import tempfile
 import time
+from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
 from identity import identify, label as label_job, link_groups
-from predict import MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, enrich, reset_wrf_samples
+from predict import (
+    MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, RUN_RETENTION_SECONDS, clear_eta, enrich, no_eta,
+    reset_wrf_samples, set_eta,
+)
 from settings import ConfigError, LOCAL_BACKGROUND_HOST, data_dir, load_config, valid_target
 from sources import (
     _background_attempt, _background_binding, _background_hash, _background_verifier, background_rows,
@@ -155,36 +160,208 @@ def local_rows(source):
                    note="项目简报 · %d/%d · %s" % (done,total,payload["checked_bjt"]))
 
 
-def receipt_forecast(r, now):
-    times = r.pop("receipts", [])
-    if not times or r["state"] != "running":
-        return
-    r.pop("eta", None)
-    r.pop("eta_samples", None)
-    r.pop("eta_spread", None)
-    r.pop("note", None)
-    durations = [b-a for a,b in zip(times, times[1:])]
-    if len(durations) < 3 or min(durations) <= 0 or r["done"] >= r["total"]:
-        return
+CYCLE_HISTORY_SECONDS = 30 * 24 * 60 * 60
+
+
+def _finite_timing(value, limit):
+    return type(value) in (int, float) and 0 <= value <= limit
+
+
+def _progress_fraction(row):
+    row.pop("progress", None)
+    done, total = row.get("done"), row.get("total")
+    if _finite_timing(total, 1e100) and total > 0 and _finite_timing(done, total):
+        row["progress"] = done / total
+
+
+def _receipt_times(raw, now):
+    if (not isinstance(raw, list) or len(raw) > 8 or
+            any(not _finite_timing(stamp, now) for stamp in raw) or
+            any(a >= b for a, b in zip(raw, raw[1:]))):
+        return None
+    return raw
+
+
+def _comparable_cycle_intervals(durations):
+    if len(durations) < 3:
+        return []
     typical = statistics.median(durations)
-    age = now-times[-1]
-    if age > max(3*typical, 1800):
-        r.update(state="stalled", note="最近一轮耗时异常，待核实")
+    return [duration for duration in durations if typical / 2 <= duration <= typical * 2]
+
+
+def _cycle_allocations(cache, spec, evidence, now):
+    if not spec or not isinstance(evidence, dict):
+        return []
+    key = hashlib.sha256(json.dumps([spec["folder"], spec["group"], spec["stamps"]],
+                                    ensure_ascii=False).encode("utf-8")).hexdigest()
+    saved = cache.setdefault("cycleAllocations", {})
+    # Retain boundaries across scheduler row retirement, bounded by the same
+    # age limit as the corresponding receipt intervals.
+    cutoff = now - CYCLE_HISTORY_SECONDS
+    for identifier in list(saved):
+        if saved[identifier]["seen"] < cutoff:
+            del saved[identifier]
+    records = saved.get(key, {}).get("allocations", [])
+    observed = evidence.get("allocations", [])
+    candidates = records + observed if isinstance(observed, list) and len(observed) <= 64 else records
+    spans = {}
+    for candidate in candidates:
+        if not isinstance(candidate, list) or len(candidate) != 3:
+            continue
+        began, end, resources = candidate
+        if (not _finite_timing(began, now) or not _finite_timing(end, now)
+                or end < cutoff or not 0 < began <= end):
+            continue
+        resources = resources if isinstance(resources, str) and 0 < len(resources) <= 300 else None
+        spans[began, resources] = max(end, spans.get((began, resources), 0))
+    allocations = [[began, end, resources] for (began, resources), end in spans.items()]
+    allocations = sorted(allocations, key=lambda allocation: allocation[1])[-64:]
+    saved[key] = {"seen": now, "allocations": allocations}
+    return allocations
+
+
+def _cycle_interval_compatible(end, duration, allocations, resources, start):
+    began = end - duration
+    for allocation_start, allocation_end, prior_resources in allocations:
+        if allocation_start >= start:
+            continue
+        if (began < allocation_start <= end or began < allocation_end <= end
+                or (prior_resources and prior_resources != resources
+                    and began < allocation_end and allocation_start <= end)):
+            return False
+    return True
+
+
+def receipt_forecast(row, now, allocations=()):
+    raw = row.pop("receipts", [])
+    evidence = row.pop("cycleEvidence", {})
+    no_eta(row, "insufficient_samples")
+    if row["state"] != "running":
         return
-    if 0 <= age < typical:
-        r["eta"] = max(1, round((r["total"]-r["done"])*typical-age))
-        r["note"] = "近 %d 轮中位耗时 %.1f 分钟" % (len(durations), typical/60)
-    else:
-        r["note"] = "本轮耗时超过近期中位数，等待新记录"
+    row.pop("note", None)
+    times = _receipt_times(raw, now)
+    done, total = row.get("done"), row.get("total")
+    if (times is None or not isinstance(evidence, dict) or evidence.get("invalid") or
+            not _finite_timing(done, 500) or not _finite_timing(total, 500) or not 0 <= done <= total):
+        no_eta(row, "invalid_progress")
+        return
+    if done == total:
+        no_eta(row, "completed")
+        return
+    live = [b - a for a, b in zip(times, times[1:])]
+    durations = _comparable_cycle_intervals(live)
+    source, anchor = "live", times[-1] if times else None
+    if len(durations) < 3:
+        old = evidence.get("history", [])
+        start = evidence.get("start")
+        if not (_finite_timing(start, now) and start > 0 and isinstance(old, list) and len(old) <= 15):
+            return
+        history = _comparable_cycle_intervals([
+            sample[1] for sample in old
+            if (isinstance(sample, list) and len(sample) == 2 and
+                _finite_timing(sample[0], start) and now - sample[0] <= CYCLE_HISTORY_SECONDS and
+                _finite_timing(sample[1], CYCLE_HISTORY_SECONDS) and sample[1] > 0 and
+                _cycle_interval_compatible(sample[0], sample[1], allocations, row.get("resources"), start))
+        ])
+        if len(history) < 3:
+            return
+        typical = statistics.median(history)
+        if any(not typical / 2 <= period <= typical * 2 for period in live):
+            return
+        durations, source = history + live, "combined" if live else "history"
+        anchor = anchor if anchor is not None else start
+    typical = statistics.median(durations)
+    age = now - anchor
+    if source == "live" and age > max(3 * typical, 1800):
+        row.update(state="stalled", note="最近一轮耗时异常，待核实")
+        no_eta(row)
+        return
+    if age >= typical:
+        no_eta(row, "beyond_history")
+        row["note"] = "本轮耗时超过近期中位数，等待新记录"
+        return
+    remaining = total - done
+    low = max(0, min(durations) - age) + (remaining - 1) * min(durations)
+    high = remaining * max(durations) - age
+    set_eta(row, remaining * typical - age, source, len(durations),
+            (low, high) if high > low else None)
+    row["note"] = "近 %d 轮中位耗时 %.1f 分钟" % (len(durations), typical / 60)
+
+
+def _campaign_dimensions(row, campaign):
+    size, limit = campaign["size"], campaign["generations"]
+    generation, within = row.get("generation"), row.get("generationDone")
+    if (type(generation) is int and type(within) is int and 1 <= generation <= limit
+            and 0 <= within <= size and row.get("generationSize") == size
+            and row.get("generations") == limit and row.get("attempt") == campaign["runId"]
+            and type(row.get("total")) is int and row["total"] == size * limit
+            and type(row.get("done")) is int and row["done"] == (generation - 1) * size + within):
+        return generation, within
+    return None
+
+
+def campaign_forecast(row, campaign, now):
+    raw = row.pop("generationReceipts", None)
+    verified = row.pop("generationReceiptVerified", None)
+    no_eta(row)
+    if campaign is None:
+        return
+    dimensions = _campaign_dimensions(row, campaign)
+    if dimensions is None:
+        if row.get("done") is not None or row.get("total") is not None:
+            no_eta(row, "invalid_progress")
+        return
+    generation, within = dimensions
+    size, limit = campaign["size"], campaign["generations"]
+    if (row["state"] == "completed" and verified is True and within == size
+            and type(row.get("accepted")) is int and row["accepted"] == generation * size):
+        row["notifyTerminalVerified"] = True
+    if row["state"] != "running":
+        return
+    if within == size and generation == limit:
+        no_eta(row, "completed")
+        return
+    if raw is None:
+        no_eta(row, "invalid_progress")
+        return
+    times = _receipt_times(raw, now)
+    if times is None or len(times) != min(8, generation - 1):
+        no_eta(row, "invalid_progress")
+        return
+    durations = [b - a for a, b in zip(times, times[1:]) if now - a <= RUN_RETENTION_SECONDS]
+    if len(durations) < 3:
+        no_eta(row, "insufficient_samples")
+        return
+    # Generations run serially, but their workers run in parallel. Historical
+    # wall durations reflect both stages and any gaps between accepted ledgers.
+    # Avoid prorating by particle count, which could hide slow or queued workers.
+    age = now - times[-1]
+    eligible = [duration - age for duration in durations if duration > age]
+    future = limit - generation
+    if len(eligible) < 2:
+        no_eta(row, "beyond_history")
+        if future:
+            low = future * min(durations) / 3600
+            high = future * max(durations) / 3600
+            row["note"] = "当前一代耗时超出历史范围 · 后续 %d 代按历史估计 %.1f–%.1f 小时" % (
+                future, low, high)
+        return
+    low = max(0, min(durations) - age) + future * min(durations)
+    remaining = statistics.median(eligible) + future * statistics.median(durations)
+    high = max(eligible) + future * max(durations)
+    set_eta(row, remaining, "combined", len(durations), (low, high))
 
 
 def background_forecast(row, run, now, stall_seconds):
     attempt, stamp, done, total = (row.get(key) for key in ("attempt", "stamp", "done", "total"))
+    no_eta(row)
     if attempt and (attempt != run.get("attempt") or (total is not None and total != run.get("total"))):
         run.clear()
         run.update(attempt=attempt, total=total)
     if (row["state"] != "running" or not attempt or done is None
             or not (type(stamp) in (int, float) and 0 < stamp <= now)):
+        if row["state"] == "running" and done is not None:
+            no_eta(row, "invalid_progress")
         run.pop("samples", None)
         run.pop("flat", None)
         return
@@ -192,6 +369,7 @@ def background_forecast(row, run, now, stall_seconds):
     last_stamp = run.get("stamp", 0)
     last_done = run.get("done")
     if stamp < last_stamp or (stamp == last_stamp and done != last_done):
+        no_eta(row, "invalid_progress")
         run.pop("samples", None)
         run.pop("flat", None)
         return
@@ -210,18 +388,23 @@ def background_forecast(row, run, now, stall_seconds):
     if done < total and flat_count >= 3 and stamp - flat_start >= stall_seconds:
         run.pop("samples", None)
         row["state"] = "stalled"
+        no_eta(row)
         row["note"] += f" · 连续 {(stamp - flat_start) // 60:.0f} 分钟进度未变"
         return
     samples = [sample for sample in run.get("samples", [])[-MAX_RATE_SAMPLES:]
                if now - sample[0] <= RATE_WINDOW_SECONDS]
     run["samples"] = samples
+    no_eta(row, "completed" if done >= total else
+           "stale_progress" if now - stamp >= stall_seconds else "insufficient_samples")
     if len(samples) < 3 or now - samples[-1][0] >= stall_seconds or done >= total:
         return
     seconds_per_unit = [(b[0] - a[0]) / (b[1] - a[1]) for a, b in zip(samples, samples[1:])]
     remaining = (total - done) * statistics.median(seconds_per_unit) - (now - samples[-1][0])
     if math.isfinite(remaining) and remaining > 0:
-        row["eta"] = max(1, round(remaining))
-        row["eta_samples"] = len(seconds_per_unit)
+        age = now - samples[-1][0]
+        bounds = [(total - done) * rate - age for rate in (min(seconds_per_unit), max(seconds_per_unit))]
+        set_eta(row, remaining, "live", len(seconds_per_unit),
+                bounds if round(max(1, bounds[1])) > round(max(1, bounds[0])) else None)
 
 
 def _verified_background_recovery(task, tasks, evidence, observations, now):
@@ -304,6 +487,9 @@ def background_snapshot(rows, host, cache, now):
         for field in ("project", "purpose"):
             if field in task:
                 row[field] = task[field]
+                row["notify" + field.title()] = task[field]
+        if resolved:
+            row["notifyOriginalAttempt"] = _background_attempt(task["expected"])
         background_forecast(row, history.setdefault(identifier, {}), now, task.get("stallSeconds", 900))
         jobs.append(row)
     return jobs
@@ -344,32 +530,46 @@ def snapshot(config, db, fetch=remote):
                 history = copy.deepcopy(cache.get("history", {}))
                 enrich([r for r in forecast_rows if "receipts" not in r], history, now)
                 for r in forecast_rows:
+                    read_invalid = r.pop("cycleReadInvalid", False)
                     if "receipts" in r:
-                        r["progress"] = r["done"]/r["total"]
-                    receipt_forecast(r, now)
+                        _progress_fraction(r)
+                        cycle = h.get("cycles", {}).get(r["id"])
+                        allocations = _cycle_allocations(
+                            cache, cycle if cycle and cycle["name"] == r["name"] else None,
+                            r.get("cycleEvidence"), now)
+                        receipt_forecast(r, now, allocations)
+                    elif read_invalid and "progress" not in r and "eta" not in r:
+                        no_eta(r, "invalid_progress")
+                campaigns = {c["name"]: c for c in h.get("campaigns", [])
+                             if c.get("receiptLayout") == "generation-v1"}
+                group_ids = Counter(r["id"] for r in rows if r.get("role") == "group")
                 for r in rows:
                     role = r.get("role")
                     if role in {"group", "controller"}:
-                        for field in ("eta", "eta_samples", "eta_spread", "receipts"):
+                        for field in ("receipts", "cycleEvidence", "cycleReadInvalid"):
                             r.pop(field, None)
                     if role == "controller":
                         for field in ("done", "total", "progress", "progressBasis", "stamp", "unitIndex"):
                             r.pop(field, None)
+                        clear_eta(r)
+                        r["etaReason"] = "controller"
                     if role == "group":
-                        r.pop("progress", None)
-                        done, total = r.get("done"), r.get("total")
-                        if (type(done) in (int, float) and type(total) in (int, float)
-                                and 0 <= done <= total < math.inf and total > 0):
-                            r["progress"] = done / total
+                        _progress_fraction(r)
+                        campaign = campaigns.get(r["name"])
+                        valid_group = r["id"] == "@" + r["name"] and group_ids[r["id"]] == 1
+                        campaign_forecast(r, campaign if valid_group else None, now)
+                    r.pop("generationReceiptVerified", None)
+                    r.pop("generationReceipts", None)
                 for r, note in zip(rows, notes):
                     if note and note != r.get("note"):
                         r["note"] = note + (" · "+r["note"] if r.get("note") else "")
                     limit, elapsed, eta = r.get("limit"), r.get("elapsed"), r.get("eta")
                     if limit and elapsed is not None and eta and elapsed + eta >= limit:
                         r["note"] = "可能超时 · " + (r.get("note") or "预计耗时超过申请时限")
-                    if r.get("eta_spread"):
+                    if r.get("eta_spread") and r.get("role") != "group":
                         low, high = r["eta_spread"]
-                        r["note"] += " · 范围 %d–%d 分钟" % (low//60, (high+59)//60)
+                        interval = "范围 %d–%d 分钟" % (low // 60, (high + 59) // 60)
+                        r["note"] = r["note"] + " · " + interval if r.get("note") else interval
                 cache.update(rows=rows, stamp=now, history=history)
                 jobs.extend(rows)
             except Exception as exc:
@@ -380,9 +580,9 @@ def snapshot(config, db, fetch=remote):
                 reset_wrf_samples(cache.get("history", {}))
                 for row in cache.get("rows", []):
                     old = time.strftime("%m-%d %H:%M", time.localtime(cache["stamp"]))
-                    stale = dict(row, state="stale", eta=None, note="上次更新 " + old)
-                    stale.pop("eta_spread", None)
-                    stale.pop("eta_samples", None)
+                    stale = dict(row, state="stale", note="上次更新 " + old)
+                    no_eta(stale)
+                    stale["eta"] = None
                     jobs.append(stale)
             if h.get("backgroundTasks") and not isinstance(background, list):
                 errors.append(label + " · 后台任务读取失败")
@@ -402,6 +602,7 @@ def snapshot(config, db, fetch=remote):
             rows = list(local_rows(source))
             for row in rows:
                 label_job(row, {})
+                row["notifyProject"] = source["name"]
             notes = [r["note"] for r in rows]
             enrich(rows, db.setdefault("summary:"+source["name"], {}), time.time())
             for r, note in zip(rows, notes):

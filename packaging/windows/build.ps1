@@ -10,7 +10,7 @@ $artifacts = Join-Path $build 'artifacts'
 $dist = Join-Path $build 'dist'
 $bundle = Join-Path $dist 'ClusterETA'
 $icon = Join-Path $repo 'assets/ClusterETA.ico'
-$version = '0.6.0'
+$version = '0.7.0'
 
 $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
 if ($compiler) {
@@ -29,7 +29,7 @@ try {
     python -B -m PyInstaller --noconfirm --clean --onedir --windowed --name ClusterETA `
         --distpath $dist --workpath (Join-Path $build 'work') --specpath $build `
         --icon $icon --add-data "${icon}:assets" `
-        --hidden-import win32timezone `
+        --hidden-import win32timezone --hidden-import win32cred --hidden-import alerts `
         --add-data "$(Join-Path $repo 'probe.py'):." --add-data "$(Join-Path $repo 'sources.py'):." windows_app.py
 
     $licenses = Join-Path $bundle 'licenses'
