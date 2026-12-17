@@ -63,6 +63,11 @@ class WindowsUI(unittest.TestCase):
         monitor.deleteLater()
         self.app.processEvents()
 
+    def assert_float_title(self, label, prefix, full_title):
+        self.assertTrue(label.text().startswith(prefix), label.text())
+        self.assertEqual(label.toolTip(), f"<qt>{full_title}</qt>")
+        self.assertLessEqual(label.fontMetrics().horizontalAdvance(label.text()), 278)
+
     def test_smoke_uses_real_setup_without_collector_or_login(self):
         with tempfile.TemporaryDirectory() as directory, patch.dict(
                 os.environ, {"HOME": directory, "USERPROFILE": directory, "HPC_DATA": directory}), patch(
@@ -180,7 +185,7 @@ class WindowsUI(unittest.TestCase):
         self.app.processEvents()
         card, title, _, bar, summary = floating.rows[0]
         self.assertTrue(card.isVisible())
-        self.assertEqual(title.text(), "Sensitivity batch · Wind study")
+        self.assert_float_title(title, "Sensitivity batch", "Sensitivity batch · Wind study")
         self.assertEqual(bar.value(), 444)
         for phrase in ("Gen 2/3 · This gen 4/12", "Computed 16/36 (44.4%) · Accepted 15/36",
                        "2 running · 1 queued · 1 failed", "1 need attention", "Controller Running",
@@ -200,7 +205,7 @@ class WindowsUI(unittest.TestCase):
 
         snapshot["jobs"][-1]["state"] = "completed"
         floating.render(snapshot, False, False, "", now + 61)
-        self.assertEqual(title.text(), "Sensitivity batch · Wind study")
+        self.assert_float_title(title, "Sensitivity batch", "Sensitivity batch · Wind study")
         self.assertIn("1 failed", summary.text())
         stale = current_snapshot(snapshot, now + 3600)
         floating.render(stale, True, False, "", now + 3600)
@@ -220,8 +225,8 @@ class WindowsUI(unittest.TestCase):
                  note="部分实时计分记录待核实 · 科研验收另行核实"),
         ]}
         floating.render(snapshot, False, False, "", now)
-        self.assertEqual([row[1].text() for row in floating.rows[:2]],
-                         ["#88.server forecast", "#89.server forecast"])
+        for row, prefix in zip(floating.rows, ("#88.server", "#89.server")):
+            self.assert_float_title(row[1], prefix, f"{prefix} forecast")
         details.render(snapshot, False, False, False, "", False, now)
         details.search.setText("#88.server forecast")
         self.assertEqual(details.inspector_title.text(), "#88.server forecast")
