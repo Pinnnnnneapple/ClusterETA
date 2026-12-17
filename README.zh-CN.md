@@ -2,7 +2,7 @@
 
 在 Mac 菜单栏、桌面浮窗和详情窗口查看多台集群上的作业。优先显示有剩余时间预测的作业。默认每 10 分钟刷新一次，也可手动刷新。应用退出或电脑休眠期间不采集。
 
-## 0.5.0 下载与快速开始
+## 0.6.0 下载与快速开始
 
 下载最新版本：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
 
@@ -50,9 +50,30 @@ open '.build/ClusterETA.app'
 - WRF 自动检查可确认归属的唯一工作目录，读取 namelist.input 与最新的 d01 计时日志。可用 wrf 字典将作业 ID 映射到远程目录。
 - 一般作业可将 progress.py 随脚本部署，在单个主进程中调用 `from progress import report` 和 `report(done, total, "case-v1")`，或执行 `python3 progress.py 30 100 --workload case-v1`。建议每分钟最多写一次，写入登录节点可见的 ~/.hpc-progress。需能匹配调度器 ID 和启动时间。计数可为批次、字节或已处理文件数。报告工具需由作业显式调用。
 - 可配置 workloads 按完整作业名指定可比工作负载。只有同主机、同任务类别、同资源描述下有至少三条耗时超过当前耗时的成功记录时，才使用历史中位数和范围。请自行区分数据量、硬件和模型版本。
-- 进度预测至少需要三个不同时间点，按最近最多八个采样点的分段速度中位数估算。超过 30 分钟的旧进度不参与速度计算。三次新上报连续至少 15 分钟无变化会提示疑似停滞。排队不推测结束时间，申请时限仅用于超时提醒。
+- 实时预测（包括单个 WRF 模拟）至少需要本次运行在三个不同时间点的新读数，按最近最多八个采样点的分段速度中位数估算。超过 30 分钟的旧进度不参与速度计算。三次新上报连续至少 15 分钟无变化会提示疑似停滞。排队或作业组用时无法确定时，剩余时间显示未知。申请时限仅用于超时提醒。
 - 可选 cycles 按作业 ID 设置 name、group、folder、stamps（同一实验按顺序排列的最多 500 个目录名）。每轮需有 COMPLETE.json，包含对应 group、stamp 和 PASS 状态。进度包含本实验断点续跑前的连续回执，速度仅用本次启动后最近最多七段回执间隔。超过典型轮长时暂停预测。结果代表最后一轮的预计时间，未计后处理。
 - 可选 campaigns 数组按 name、path、size、generations、run 读取分代实验检查点，要求此前各代完整，每代工作量相近。可设 paused。顶层 summaries 数组可用 name、file 读取带 checked_bjt 和 completed、total 的项目简报。汇总行独立展示，不重复计入调度器任务数。检查点估计不能代替科研验收。
+
+## 作业组与分代实验
+
+桌面应用会将同一主机上可见的数组子任务合并展示，详情保留每个任务的原始编号和状态。在主机配置中添加 `groups` 可关联一个批次或它的控制作业。以下示例采用当前批次专用的命名。
+
+```json
+{
+  "groups": [{
+    "name": "夏季集合模拟",
+    "campaign": "夏季实验",
+    "members": ["summer26-wrf"],
+    "controllers": ["summer26-controller"],
+    "jobIds": ["123_7"],
+    "controllerIds": ["456"]
+  }]
+}
+```
+
+每组须有唯一 `name`。可选的 `campaign` 须与同一主机的 `campaigns[].name` 完全一致。`members` 和 `controllers` 是可选的作业名前缀列表，忽略大小写，前缀须匹配完整名称或以 `.`、`_`、`-` 为边界。`jobIds` 和 `controllerIds` 是可选的调度器作业编号列表，按原编号精确匹配。后续提交的作业可沿用本批次专用前缀。多重匹配的作业单独显示。单凭作业分组无法确定进度和用时。
+
+兼容的 WRF 分代实验可将 `receiptLayout` 设为 `generation-v1`，并填入完全一致的运行标识字符串 `runId`。`path` 指向远端检查点，可用绝对路径或 `~/`。采集器读取实验发布的提交意图、计分和质控回执，以及验收台账。可按准确的数组编号和名称自动关联 Slurm、LSF 或 PBS 子任务。每代最多 128 个成员，最多 128 代，合计最多 4096 个成员。已计算进度包含通过回执核验的当前计分，「已验收」计数反映实验流程已登记验收的计分。科研验收另行进行。每台主机的实验共用 20 秒读取和核对回执元数据的预算。预算耗尽、证据缺失或不一致时，进度可能显示未知。整个实验的预计剩余时间显示未知。
 
 ## 识别项目与补跑（0.2）
 
@@ -90,7 +111,7 @@ open '.build/ClusterETA.app'
 
 本机进程使用顶层 `backgroundTasks` 列表，远程进程使用对应主机的 `hosts[].backgroundTasks`。任务状态 JSON 包含 `host`、`pid`、`started_utc`、`updated_utc`、`status`、`done`、`total` 和 `phase`。例如 `done: 25`、`total: 100` 表示 100 个单位中完成 25 个。通过 `expected` 绑定本次运行，通过 `script` 和 `args` 核对进程身份。`exitFile` 使用独立路径记录退出状态。配置 `manifest` 时，清单文件的 SHA-256 必须与状态 JSON 中的 `manifest_sha256` 一致，且状态的 `phase` 必须为 `ready`。普通重试请单独绑定新身份和路径。
 
-当前 main 分支可在同一次采集中根据同一台主机上的回执识别恢复。如果接替任务覆盖了原状态文件，请保留原任务的 `expected` 绑定和本次启动专用的 `exitFile`。原退出文件须证明任务在接替和验收开始前已经失败。验收应配置准确的身份以及各自独立的状态和退出文件。两份回执须显示计数已满、状态已完成且清单为 `ready`，并使用相同的清单路径、SHA-256 和总量。回执还须匹配一个已配置的工作摘要或至少两个已配置的工作标识。验收完成时间不得早于接替任务完成时间，验收退出文件须在验收完成时或之后记录成功。
+ClusterETA 可在同一次采集中根据同一台主机上的回执识别恢复。如果接替任务覆盖了原状态文件，请保留原任务的 `expected` 绑定和本次启动专用的 `exitFile`。原退出文件须证明任务在接替和验收开始前已经失败。验收应配置准确的身份以及各自独立的状态和退出文件。两份回执须显示计数已满、状态已完成且清单为 `ready`，并使用相同的清单路径、SHA-256 和总量。回执还须匹配一个已配置的工作摘要或至少两个已配置的工作标识。验收完成时间不得早于接替任务完成时间，验收退出文件须在验收完成时或之后记录成功。
 
 断点续跑可以用同一 PID 写出两份回执。两份回执的启动时间须不同，接替回执须包含 `resumed: true`，双方须记录相同且有效的 `parent_sha256`，配置的工作字段也须相容。
 

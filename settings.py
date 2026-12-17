@@ -89,8 +89,18 @@ def _validate_remote_sources(host, where):
             if type(value) is not int or value < 1:
                 raise ConfigError(f"{field}.{key} must be a positive integer")
         run = campaign.get("run")
-        if not (isinstance(run, str) or type(run) is int):
+        if ("receiptLayout" not in campaign or "run" in campaign) and not (
+                isinstance(run, str) or type(run) is int):
             raise ConfigError(f"{field}.run must be text or an integer")
+        if "runId" in campaign:
+            _text(campaign, "runId", field)
+        if "receiptLayout" in campaign:
+            if campaign["receiptLayout"] != "generation-v1":
+                raise ConfigError(f"{field}.receiptLayout must be generation-v1")
+            _text(campaign, "runId", field)
+            if (max(campaign["size"], campaign["generations"]) > 128
+                    or campaign["size"] * campaign["generations"] > 4096):
+                raise ConfigError(f"{field} exceeds the generation-v1 receipt limits")
         if "paused" in campaign and not isinstance(campaign["paused"], bool):
             raise ConfigError(f"{field}.paused must be a boolean")
     cycles = host.get("cycles", {})
@@ -108,6 +118,34 @@ def _validate_remote_sources(host, where):
                        for s in stamps)
                 or len(set(stamps)) != len(stamps)):
             raise ConfigError(f"{field}.stamps must contain 1–500 unique directory names")
+
+
+def _validate_groups(host, where):
+    campaigns = [campaign["name"] for campaign in host.get("campaigns", [])]
+    names, linked = set(), set()
+    selectors = {"members", "controllers", "jobIds", "controllerIds"}
+    for group, field in _records(host.get("groups", []), f"{where}.groups"):
+        name = _text(group, "name", field)
+        if name in names:
+            raise ConfigError(f"{field}.name must be unique within the host")
+        names.add(name)
+        if group.keys() - selectors - {"name", "campaign"}:
+            raise ConfigError(f"{field} contains an unsupported field")
+        if "campaign" in group:
+            campaign = _text(group, "campaign", field)
+            if campaigns.count(campaign) != 1 or campaign in linked:
+                raise ConfigError(f"{field}.campaign must link a unique campaign on this host once")
+            linked.add(campaign)
+        elif "group:" + name in campaigns:
+            raise ConfigError(f"{field}.name must not collide with a campaign identifier")
+        for key in selectors & group.keys():
+            values = group[key]
+            if (not isinstance(values, list)
+                    or any(not isinstance(v, str) or not v.strip() or "\0" in v for v in values)):
+                raise ConfigError(f"{field}.{key} must contain nonempty strings")
+            normalized = values if key.endswith("Ids") else [v.casefold() for v in values]
+            if len(normalized) != len(set(normalized)):
+                raise ConfigError(f"{field}.{key} must contain unique strings")
 
 
 def _validate_background(value, field, ids, directory=None):
@@ -199,6 +237,7 @@ def load_config(path: Path) -> dict:
             _text(rule, "project", field)
             _string_map(rule.get("purposes", {}), f"{field}.purposes")
         _validate_remote_sources(host, where)
+        _validate_groups(host, where)
         _validate_background(host.get("backgroundTasks", []), f"{where}.backgroundTasks", background_ids)
     for summary, where in _records(config.get("summaries", []), "summaries"):
         _text(summary, "name", where)

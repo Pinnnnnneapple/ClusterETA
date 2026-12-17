@@ -535,10 +535,12 @@ def _namelist(text):
     return start, length
 
 
-def _wrf(cwd, fresh_after):
+def _wrf(cwd, fresh_after, owned=False):
     directory = _open_work_dir(cwd)
     try:
-        namelist, _ = _file_excerpt(directory, "namelist.input", NAMELIST_LIMIT)
+        if owned and os.fstat(directory).st_uid != os.getuid():
+            return {}
+        namelist, _ = _file_excerpt(directory, "namelist.input", NAMELIST_LIMIT, owned=owned)
         if not namelist:
             return {}
         start, total = _namelist(namelist)
@@ -547,7 +549,7 @@ def _wrf(cwd, fresh_after):
         progress = []
         for name in ("rsl.out.0000", "rsl.error.0000"):
             try:
-                tail, stamp = _file_excerpt(directory, name, LOG_TAIL, fresh_after)
+                tail, stamp = _file_excerpt(directory, name, LOG_TAIL, fresh_after, owned=owned)
             except OSError:
                 continue
             if not tail:
@@ -683,6 +685,11 @@ def probe(config):
     jobs = adapter(username)
     config["detected"] = scheduler
 
+    campaign_freshness = {}
+    config.pop("_campaign_wrf", None)
+    generation_receipts = ("campaigns" in config.get("plugins", ("campaigns",))
+                           and any(item.get("receiptLayout") == "generation-v1"
+                                   for item in config.get("campaigns", [])))
     wrf_enabled = "plugins" not in config or "wrf" in config["plugins"]
     wrf_paths, wrf_usage = _active_paths(jobs, config.get("wrf", {})) if wrf_enabled else ({}, {})
     log_paths, log_usage = _active_paths(jobs, {}) if log_rule else ({}, {})
@@ -691,6 +698,8 @@ def probe(config):
         fresh_after = job.pop("_fresh_after", None)
         if job["state"] != "running" or fresh_after is None:
             continue
+        if generation_receipts:
+            campaign_freshness[job["id"]] = fresh_after
         # A generic log fills a gap in WRF progress. Explicit progress JSON and
         # cycle receipts still take precedence when applied after this probe.
         wrf_cwd = wrf_paths.get(job["id"])
@@ -701,7 +710,7 @@ def probe(config):
             except (OSError, ValueError, KeyError, OverflowError):
                 progress = {}
             if progress:
-                job.update(progress)
+                job.update(progress, progressBasis="wrf")
                 continue
         log_cwd = log_paths.get(job["id"])
         if (log_cwd and log_usage[log_cwd] == 1 and log_examined < MAX_LOG_JOBS
@@ -711,4 +720,6 @@ def probe(config):
                 job.update(_log_progress(log_cwd, log_rule["file"], line_pattern, fresh_after))
             except (OSError, ValueError):
                 pass
+    if generation_receipts:
+        config["_campaign_wrf"] = (campaign_freshness, MAX_WRF_JOBS - wrf_examined)
     return jobs

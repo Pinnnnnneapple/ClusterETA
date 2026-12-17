@@ -58,7 +58,7 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - run: python -m pip install -r packaging/windows/requirements.txt
-      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_background test_background_collect test_win_background
+      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_groups test_background test_background_collect test_win_background
       - shell: pwsh
         run: ./packaging/windows/build.ps1
       - shell: pwsh
@@ -106,6 +106,10 @@ jobs:
           cd release
           sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
           cat > notes.txt <<'NOTES'
+          Expand job groups to see array members and controllers. Campaign progress can use generation receipts, and verified recoveries stay linked to the original failure. Updated app icons for macOS and Windows.
+
+          展开作业组可查看数组子任务和控制作业。实验进度可依据分代回执，已核实的恢复会关联原始失败。更新了 macOS 和 Windows 应用图标。
+
           macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
           Windows 10/11 x64. SSH access to your cluster is required for live monitoring.
 

@@ -4,7 +4,7 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.5.0 preview.** The native desktop app is for macOS. The Python CLI runs independently of the app and requires no AI account. A Windows 10/11 x64 desktop preview is also available.
+**0.6.0 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
 
 ## Download and quick start
 
@@ -66,7 +66,28 @@ python3 -B hpcmon.py status 12345 --host Lab
 
 ## Understanding predictions
 
-For ordinary progress reports the estimator needs three distinct timestamps. It uses the median of recent interval speeds. Slow or irregular work can make estimates change. A historical fallback needs at least three comparable successful durations longer than the current elapsed time. Queued jobs have no finish estimate. A scheduler time limit is used only to warn of risk. A missing job is never inferred to have succeeded.
+For a live progress estimate, including an individual WRF simulation, the estimator needs three fresh readings at distinct times in the same attempt. It uses the median of recent interval speeds. Ordinary jobs can use a historical fallback with at least three comparable successful durations longer than the current elapsed time. Queued jobs and groups with uncertain durations show an unknown ETA. Scheduler time limits support timeout warnings. A missing job is never inferred to have succeeded.
+
+## Job groups and campaigns
+
+The desktop apps group visible members of a scheduler array on the same host. The detailed view keeps their raw job IDs and states. Add `groups` inside a host to link a batch or attach its controller jobs. This example uses run-specific names.
+
+```json
+{
+  "groups": [{
+    "name": "Summer ensemble",
+    "campaign": "Summer study",
+    "members": ["summer26-wrf"],
+    "controllers": ["summer26-controller"],
+    "jobIds": ["123_7"],
+    "controllerIds": ["456"]
+  }]
+}
+```
+
+Each group needs a unique `name`. The optional `campaign` matches a `campaigns[].name` on this host exactly. `members` and `controllers` are optional lists of case-insensitive job name prefixes that must end at the full name or before `.`, `_`, or `-`. `jobIds` and `controllerIds` are optional lists of exact scheduler IDs. Use stable, run-specific prefixes for future jobs. Ambiguous matches stay separate. Grouping alone leaves progress and duration unknown.
+
+Campaigns can still read legacy checkpoints with `name`, `path`, `size`, `generations` and `run`. Set `receiptLayout` to `generation-v1` and set `runId` to the exact run string to read compatible WRF campaign receipts. `path` points to the remote checkpoint and uses an absolute path or `~/`. The format needs the campaign's intents, score and QC receipts, and acceptance ledgers. Receipt-based worker linking uses exact Slurm, LSF, or PBS array IDs and names. Each dimension is capped at 128 and the product at 4,096. Computed progress includes current scores backed by verified receipts. The accepted count tracks scores recorded by the campaign as accepted. Scientific acceptance remains a separate assessment. Progress can be unknown if evidence is missing or inconsistent, or if receipt replay uses up the 20-second metadata budget shared by campaigns on the host. Campaign-wide ETA stays unknown.
 
 ## Privacy and verification
 
@@ -78,7 +99,7 @@ The collector has no submit or cancel actions. It sends a read-only Python probe
 
 Use the top-level `backgroundTasks` list for local processes and `hosts[].backgroundTasks` for remote processes. A task reports a JSON status file containing `host`, `pid`, `started_utc`, `updated_utc`, `status`, `done`, `total`, and `phase`. The values `done: 25` and `total: 100` report 25 of 100 units. Configure `expected` to bind the status to the intended run, and `script` and `args` to verify its process identity. Use a separate `exitFile` path for the exit status. When `manifest` is configured, the file’s SHA-256 must match `manifest_sha256` in the status JSON and the status `phase` must be `ready`. For ordinary retries, bind the new identity and paths separately.
 
-The current main branch can recognize recovery from receipts collected on one host in a single poll. If a replacement overwrites the original status file, keep the original task’s `expected` binding and its launch-specific `exitFile`. That exit must show failure before both the replacement and verification start. Configure verification with its exact identity and its own status and exit files. Both receipts must report completion with full counts and the same `ready` manifest path, SHA-256 and total. They must agree on a configured work digest or at least two configured work identifiers. Verification must finish at or after replacement completion, and its exit file must record success at or after verification finishes.
+ClusterETA can recognize recovery from receipts collected on one host in a single poll. If a replacement overwrites the original status file, keep the original task’s `expected` binding and its launch-specific `exitFile`. That exit must show failure before both the replacement and verification start. Configure verification with its exact identity and its own status and exit files. Both receipts must report completion with full counts and the same `ready` manifest path, SHA-256 and total. They must agree on a configured work digest or at least two configured work identifiers. Verification must finish at or after replacement completion, and its exit file must record success at or after verification finishes.
 
 A resumed run can publish both receipts with the same PID if their start timestamps differ, its replacement receipt reports `resumed: true`, both receipts carry the same valid `parent_sha256`, and their configured work fields are compatible.
 

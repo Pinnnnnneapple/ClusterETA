@@ -13,6 +13,22 @@ PURPOSES = {
 }
 RETRY = re.compile(r"(?i)^(.+?)[_.-](?:retry|rerun)[_.-]?[1-9]\d*$")
 WINDOW = 24 * 3600
+ARRAY_IDS = {
+    "slurm": re.compile(r"([0-9]+)_([0-9]+)()"),
+    "lsf": re.compile(r"([0-9]+)\[([0-9]+)\](@[\w.-]+)?", re.ASCII),
+    "pbs": re.compile(r"([0-9]+)\[([0-9]+)\]((?:\.[\w.-]+)?(?:@[\w.-]+)?)", re.ASCII),
+}
+
+
+def _prefix_matches(name, prefix):
+    return re.match(re.escape(prefix) + r"(?:[_.-]|\Z)", name, re.I) is not None
+
+
+def _project_rules(name, host):
+    matches = [r for r in host.get("projects", []) if r.get("prefix") and
+               _prefix_matches(name, r["prefix"])]
+    longest = max((len(r["prefix"]) for r in matches), default=0)
+    return [r for r in matches if len(r["prefix"]) == longest]
 
 
 def label(row, host):
@@ -21,12 +37,9 @@ def label(row, host):
         row["project"] = row["host"] if "简报" in row.get("note", "") else name
         row["purpose"] = name if row["project"] != name else "实验总进度"
         return
-    matches = [r for r in host.get("projects", []) if r.get("prefix") and
-               re.match(re.escape(r["prefix"]) + r"(?:[_.-]|$)", name, re.I)]
+    rules = _project_rules(name, host)
     tokens = re.split(r"[_.-]+", name)
-    if matches:
-        longest = max(len(r["prefix"]) for r in matches)
-        rules = [r for r in matches if len(r["prefix"]) == longest]
+    if rules:
         if len(rules) != 1:
             return
         rule = rules[0]
@@ -122,3 +135,94 @@ def identify(rows, host, cache, now):
     for row in rows:
         row.pop("commandKey", None)
         row.pop("cwd", None)
+
+
+def _array_member(row, scheduler):
+    pattern = ARRAY_IDS.get(scheduler)
+    match = pattern.fullmatch(row["id"]) if pattern else None
+    if match:
+        base, index, suffix = match.groups()
+        if len(index) <= 15:  # Safely representable by all desktop clients.
+            return base + (suffix or ""), int(index)
+    return None, None
+
+
+def _group_name(row, scheduler, index):
+    name = row["name"]
+    if scheduler == "lsf" and index is not None:
+        return re.sub(r"\s*\[0*" + str(index) + r"\]\Z", "", name)
+    return name
+
+
+def _child_roles(row, rules, name):
+    for rule in rules:
+        parent_id = "@" + rule["campaign"] if "campaign" in rule else "@group:" + rule["name"]
+        for role, prefixes, exact in (("worker", "members", "jobIds"),
+                                      ("controller", "controllers", "controllerIds")):
+            if row["id"] in rule.get(exact, []) or any(
+                    _prefix_matches(name, prefix) for prefix in rule.get(prefixes, [])):
+                yield parent_id, rule["name"], role
+
+
+def link_groups(rows, host):
+    """Link only unique rows within this scheduler response and host."""
+    scheduler = host["scheduler"]
+    rules = host.get("groups", [])
+    ids = Counter(row["id"] for row in rows)
+    campaign_ids = {"@" + campaign["name"] for campaign in host.get("campaigns", [])}
+    parents, linked, arrays, candidates = {}, defaultdict(list), defaultdict(list), defaultdict(list)
+    claimed_arrays = set()
+    for row in rows:
+        identifier = row["id"]
+        if identifier.startswith("@"):
+            if identifier in campaign_ids or row.get("role") == "group":
+                row["role"] = "group"
+                parents[identifier] = row
+            continue
+        base, index = _array_member(row, scheduler)
+        if base is not None:
+            arrays[base].append((row, "worker", index))
+        if row.get("parentId"):
+            linked[row["parentId"]].append(row)
+            if base is not None:
+                claimed_arrays.add(base)
+            continue
+        matches = list(_child_roles(row, rules, _group_name(row, scheduler, index)))
+        if matches and base is not None:
+            claimed_arrays.add(base)
+        if len(matches) == 1 and ids[identifier] == 1:
+            parent_id, name, role = matches[0]
+            candidates[(parent_id, name)].append((row, role, index))
+
+    auto_parents = set()
+    for base, members in arrays.items():
+        parent_id = "@array:" + base
+        if (len(members) > 1 and parent_id not in campaign_ids and not ids[parent_id] and base not in claimed_arrays
+                and len({i for _, _, i in members}) == len(members)
+                and all(ids[row["id"]] == 1 for row, _, _ in members)):
+            first, _, index = members[0]
+            candidates[(parent_id, _group_name(first, scheduler, index))].extend(members)
+            auto_parents.add(parent_id)
+
+    candidate_ids = Counter(parent_id for parent_id, _ in candidates)
+    for (parent_id, name), members in candidates.items():
+        parent = parents.get(parent_id)
+        children = [(row, index) for row, _, index in members]
+        children += [(row, _array_member(row, scheduler)[1]) for row in linked[parent_id]]
+        inferred = {row["project"] for row, _ in children if row.get("project")}
+        explicit = {r["project"] for row, index in children
+                    for r in _project_rules(_group_name(row, scheduler, index), host)}
+        if (candidate_ids[parent_id] > 1 or ids[parent_id] > (1 if parent else 0) or len(explicit) > 1
+                or (parent_id in auto_parents and len(inferred) > 1)):
+            continue
+        if parent is None:
+            states = {row["state"] for row, _, _ in members}
+            state = next((s for s in ("running", "queued", "paused") if s in states), "unknown")
+            projects = explicit or inferred
+            parent = dict(id=parent_id, host=host["name"], name=name, state=state, role="group",
+                          project=next(iter(projects)) if len(projects) == 1 else name, purpose="作业组")
+            rows.append(parent)
+        for row, role, index in members:
+            row.update(parentId=parent_id, role=role)
+            if index is not None and role == "worker":
+                row["unitIndex"] = index

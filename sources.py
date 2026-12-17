@@ -9,8 +9,12 @@ import stat
 import struct
 import sys
 import time
+from collections import Counter, OrderedDict
 from datetime import datetime, timezone
 from pathlib import Path
+
+if "_open_work_dir" not in globals():
+    from probe import _open_work_dir, _safe_open, _wrf
 
 
 def small(path):
@@ -87,13 +91,17 @@ def _background_work_fields(expected):
     return {key: value for key, value in expected.items() if key not in _BACKGROUND_RECORD_FIELDS}
 
 
-def _background_hash(value):
+def _sha256_hex(value):
     return isinstance(value, str) and re.fullmatch(r"[0-9a-f]{64}", value) is not None
+
+
+# The local collector also validates background history hashes.
+_background_hash = _sha256_hex
 
 
 def _strong_background_work(fields):
     values = fields.values()
-    return any(_background_hash(value) for value in values) or sum(
+    return any(_sha256_hex(value) for value in values) or sum(
         type(value) is int or (isinstance(value, str) and bool(value.strip())) for value in values) >= 2
 
 
@@ -332,7 +340,7 @@ def _read_background(spec, row, now, tasks):
         if spec.get("manifest"):
             digest = receipt.get("manifest_sha256")
             row["note"] = "完成记录的清单待核实"
-            if phase != "ready" or not _background_hash(digest):
+            if phase != "ready" or not _sha256_hex(digest):
                 return
             manifest, _ = _owned_bytes(spec["manifest"], 16 * 1024 * 1024)
             if hashlib.sha256(manifest).hexdigest() != digest:
@@ -400,7 +408,7 @@ def _resolve_background(primary, row, result, results):
         # A resumed run can write two receipts under one PID for different stages.
         parent = receipt.get("parent_sha256")
         if (result["started"] == checked["started"] or receipt.get("resumed") is not True
-                or not _background_hash(parent) or checked["receipt"].get("parent_sha256") != parent):
+                or not _sha256_hex(parent) or checked["receipt"].get("parent_sha256") != parent):
             return
     elif not _strong_background_work(work):
         return
@@ -468,6 +476,7 @@ def _progress(rows, config):
             if (data["id"] == key and start > 0 and start - 5 <= stamp <= time.time() + 5
                     and abs(mtime - stamp) < 60 and math.isfinite(total)
                     and 0 <= done <= total and total > 0):
+                row.pop("progressBasis", None)
                 row.update(done=done, total=total, stamp=stamp,
                            workload=str(data.get("workload", ""))[:100])
         except (OSError, ValueError, KeyError, TypeError, OverflowError):
@@ -475,12 +484,422 @@ def _progress(rows, config):
     return rows
 
 
+_CAMPAIGN_ERRORS = (OSError, ValueError, KeyError, TypeError, OverflowError, RecursionError)
+
+
+def _campaign_require(condition):
+    if not condition:
+        raise ValueError("inconsistent campaign metadata")
+
+
+def _campaign_int(value, maximum):
+    return type(value) is int and 1 <= value <= maximum
+
+
+def _campaign_parent(path, dirs):
+    if path in dirs:
+        dirs.move_to_end(path)
+        return dirs[path]
+    if path == path.parent:
+        fd = _safe_open(str(path), directory=True)
+    else:
+        fd = _safe_open(path.name, parent=_campaign_parent(path.parent, dirs), directory=True)
+    if len(dirs) >= 32:
+        _, old_fd = dirs.popitem(last=False)
+        os.close(old_fd)
+    dirs[path] = fd
+    return fd
+
+
+def _campaign_json(path, budget, dirs=None):
+    _campaign_require(hasattr(os, "O_NOFOLLOW") and budget["reads"] > 0 and budget["bytes"] > 0
+                      and time.monotonic() <= budget["deadline"])
+    budget["reads"] -= 1
+    parent = _open_work_dir(str(path.parent)) if dirs is None else _campaign_parent(path.parent, dirs)
+    try:
+        with os.fdopen(_safe_open(path.name, parent=parent), "rb") as stream:
+            before = os.fstat(stream.fileno())
+            limit = min(1024 * 1024, budget["bytes"])
+            _campaign_require(stat.S_ISREG(before.st_mode) and before.st_uid == os.getuid()
+                              and before.st_size <= limit)
+            raw = stream.read(before.st_size + 1)
+            after = os.fstat(stream.fileno())
+    finally:
+        if dirs is None:
+            os.close(parent)
+    budget["bytes"] -= len(raw)
+    _campaign_require(len(raw) == before.st_size and
+                      (before.st_size, before.st_mtime_ns, before.st_ctime_ns) ==
+                      (after.st_size, after.st_mtime_ns, after.st_ctime_ns))
+
+    def pairs(items):
+        data = {}
+        for key, value in items:
+            _campaign_require(key not in data)
+            data[key] = value
+        return data
+
+    def invalid(_):
+        raise ValueError("nonfinite campaign metadata")
+
+    data = json.loads(raw.decode("utf-8"), object_pairs_hook=pairs, parse_constant=invalid)
+    _campaign_require(isinstance(data, dict))
+    return data, hashlib.sha256(raw).hexdigest(), before.st_mtime
+
+
+def _campaign_indices(value, size):
+    _campaign_require(isinstance(value, list) and 0 < len(value) <= size
+                      and all(_campaign_int(index, size) for index in value))
+    indices = set(value)
+    _campaign_require(len(indices) == len(value))
+    return indices
+
+
+def _campaign_number(value):
+    return type(value) in (int, float) and math.isfinite(value) and value >= 0
+
+
+def _campaign_directory(root, generation, stage, attempt):
+    return root / ("g%02d" % generation) / stage / ("attempt%02d" % attempt)
+
+
+class _GenerationReceipts:
+    def __init__(self, item, budget, dirs):
+        self.path = Path(item["path"]).expanduser()
+        self.root = self.path.parent
+        self.size = item["size"]
+        self.generations = item["generations"]
+        self.budget = budget
+        self.dirs = dirs
+        self.intents = {}
+        _campaign_require(self.path.is_absolute() and ".." not in self.path.parts
+                          and len(self.path.parts) <= 48 and
+                          _campaign_int(self.size, 128) and _campaign_int(self.generations, 128)
+                          and self.size * self.generations <= 4096)
+        self.checkpoint, self.digest, self.stamp = self.read(self.path)
+        self.generation = self.checkpoint["generation"]
+        self.stage = self.checkpoint["stage"]
+        self.attempt = self.checkpoint["attempt"]
+        self.phase = self.checkpoint["phase"]
+        _campaign_require(_campaign_int(self.generation, self.generations)
+                          and self.stage in ("materialize", "wrf")
+                          and _campaign_int(self.attempt, 1000)
+                          and self.phase in ("ready", "intent", "running", "failed", "finished"))
+        self.indices = _campaign_indices(self.checkpoint["indices"], self.size)
+        self.context = {key: self.checkpoint[key] for key in ("run", "manifest_sha", "state_sha")}
+        _campaign_require(isinstance(item["runId"], str) and bool(item["runId"].strip())
+                          and self.context["run"] == item["runId"]
+                          and all(_sha256_hex(self.context[key])
+                                  for key in ("manifest_sha", "state_sha")))
+        self.keys = {str(index) for index in range(1, self.size + 1)}
+
+    def read(self, path):
+        return _campaign_json(path, self.budget, self.dirs)
+
+    def intent(self, generation, stage, attempt):
+        key = generation, stage, attempt
+        if key in self.intents:
+            return self.intents[key]
+        directory = _campaign_directory(self.root, *key)
+        intent, digest, _ = self.read(directory / (stage + ".intent.json"))
+        expected = dict(run=self.context["run"], manifest_sha=self.context["manifest_sha"],
+                        generation=generation, stage=stage, attempt=attempt)
+        if generation == self.generation:
+            expected["state_sha"] = self.context["state_sha"]
+        _campaign_require(_matches(intent, expected) and _sha256_hex(intent.get("state_sha")))
+        indices = _campaign_indices(intent["indices"], self.size)
+        self.intents[key] = directory, intent, digest, indices
+        return self.intents[key]
+
+    def ledger(self, generation):
+        path = self.root / ("g%02d" % generation) / "wrf.accepted.json"
+        try:
+            ledger, _, _ = self.read(path)
+        except FileNotFoundError:
+            if generation < self.generation:
+                raise
+            return {}
+        _campaign_require(ledger.keys() == self.keys)
+        return ledger
+
+    def score_row(self, row):
+        _campaign_require(isinstance(row, dict) and _campaign_int(row.get("attempt"), 1000)
+                          and _campaign_int(row.get("job"), (1 << 63) - 1)
+                          and _campaign_number(row.get("J"))
+                          and all(_sha256_hex(row.get(key))
+                                  for key in ("intent_sha", "done_sha", "score_sha")))
+
+    def previous(self):
+        for generation in range(1, self.generation):
+            ledger = self.ledger(generation)
+            state_shas, jobs = set(), {}
+            for particle, row in ledger.items():
+                state_shas.add(self.check_score(generation, int(particle), row))
+                _campaign_require(jobs.setdefault(row["attempt"], row["job"]) == row["job"])
+            _campaign_require(len(state_shas) == 1)
+        return (self.generation - 1) * self.size
+
+    def checked_done(self, directory, particle, stage, row):
+        done, digest, _ = self.read(directory / (stage + ".done.json"))
+        _campaign_require(digest == row["done_sha"] and
+                          _matches(done, dict(job=row["job"], particle=particle,
+                                              intent_sha=row["intent_sha"])))
+        return done
+
+    def check_materialized(self, generation, particle, row, state_sha):
+        _campaign_require(isinstance(row, dict) and _campaign_int(row.get("attempt"), 1000)
+                          and _campaign_int(row.get("job"), (1 << 63) - 1)
+                          and all(_sha256_hex(row.get(key))
+                                  for key in ("intent_sha", "done_sha", "qc_sha", "input_sha")))
+        directory, intent, digest, indices = self.intent(generation, "materialize", row["attempt"])
+        _campaign_require(digest == row["intent_sha"] and particle in indices
+                          and intent["state_sha"] == state_sha)
+        directory = directory / ("p%02d" % particle)
+        done = self.checked_done(directory, particle, "materialize", row)
+        qc, digest, _ = self.read(directory / "qc.json")
+        _campaign_require(digest == row["qc_sha"] and
+                          _matches(done, {key: row[key] for key in ("qc_sha", "input_sha")}) and
+                          _matches(qc, dict(generation=generation, particle=particle,
+                                            wrfinput_sha256=row["input_sha"])) and qc["pass"] is True)
+
+    def check_score(self, generation, particle, row, live=None):
+        self.score_row(row)
+        directory, intent, digest, indices = self.intent(generation, "wrf", row["attempt"])
+        _campaign_require(digest == row["intent_sha"] and particle in indices)
+        directory = directory / ("p%02d" % particle)
+        done = self.checked_done(directory, particle, "wrf", row) if live is None else live
+        score, digest, _ = self.read(directory / "score.json")
+        materialized = intent["materialized"][str(particle)]
+        _campaign_require(digest == row["score_sha"] and done["score_sha"] == digest
+                          and _campaign_number(score["J"]) and _campaign_number(done["J"])
+                          and score["J"] == done["J"] == row["J"]
+                          and _matches(score, dict(job=str(row["job"]), index=str(particle)))
+                          and done["materialized"] == materialized)
+        if generation == self.generation:
+            _campaign_require(self.checkpoint["materialized"][str(particle)] == materialized)
+        self.check_materialized(generation, particle, materialized, intent["state_sha"])
+        return intent["state_sha"]
+
+    def current_intent(self):
+        directory, intent, digest, indices = self.intent(self.generation, self.stage, self.attempt)
+        _campaign_require(indices == self.indices and
+                          intent["materialized"] == self.checkpoint["materialized"] and
+                          isinstance(self.checkpoint["materialized"], dict) and
+                          _campaign_int(self.checkpoint["job"], (1 << 63) - 1) and
+                          isinstance(self.checkpoint["name"], str) and
+                          re.fullmatch(r"[A-Za-z0-9_.-]{1,200}", self.checkpoint["name"]))
+        return directory, digest
+
+    def counts(self, live_intent):
+        previous = self.previous()
+        ledger = self.ledger(self.generation)
+        checkpoint_rows = self.checkpoint["accepted"] if self.stage == "wrf" else {}
+        _campaign_require(isinstance(checkpoint_rows, dict) and checkpoint_rows.keys() <= self.keys
+                          and (self.stage == "wrf" or not ledger)
+                          and all(key not in ledger or ledger[key] == row
+                                  for key, row in checkpoint_rows.items()))
+        accepted = dict(ledger, **checkpoint_rows)
+        for key, row in accepted.items():
+            self.check_score(self.generation, int(key), row)
+            _campaign_require(row["attempt"] <= self.attempt)
+            if live_intent is not None and row["attempt"] == self.attempt:
+                _campaign_require(row["job"] == self.checkpoint["job"])
+        live_count, degraded, stamp = 0, False, self.stamp
+        if live_intent is not None and self.stage == "wrf":
+            directory, digest = live_intent
+            for index in sorted(self.indices):
+                if str(index) in accepted:
+                    continue
+                try:
+                    done, done_sha, mtime = self.read(directory / ("p%02d" % index) / "wrf.done.json")
+                except FileNotFoundError:
+                    continue
+                except _CAMPAIGN_ERRORS:
+                    degraded = True
+                    continue
+                try:
+                    _campaign_require(_matches(done, dict(job=self.checkpoint["job"], particle=index,
+                                                          intent_sha=digest)))
+                    row = dict(done, done_sha=done_sha, attempt=self.attempt)
+                    self.check_score(self.generation, index, row, live=done)
+                except _CAMPAIGN_ERRORS:
+                    degraded = True
+                    continue
+                live_count += 1
+                stamp = max(stamp, mtime)
+        return previous + len(accepted), len(accepted) + live_count, stamp, degraded
+
+
+def _campaign_workers(receipts, scheduler_rows, scheduler, parent, directory):
+    base = str(receipts.checkpoint["job"])
+    index = r"([1-9]\d{0,2})"
+    if scheduler == "slurm":
+        pattern = re.compile(base + "_" + index)
+    elif scheduler == "lsf":
+        pattern = re.compile(base + r"\[" + index + r"\]")
+    elif scheduler == "pbs":
+        suffix = r"(\.[A-Za-z0-9][A-Za-z0-9.-]{0,127})?"
+        pattern = re.compile(base + r"\[" + index + r"\]" + suffix)
+        variants = re.compile(base + r"(?:\[[\d,: %\-]*\])?" + suffix + r"(@[\w.-]+)?")
+        servers = {match.groups() for job in scheduler_rows
+                   for match in [variants.fullmatch(job["id"])] if match is not None}
+        if len(servers) != 1 or next(iter(servers))[1] is not None:
+            return []
+    else:
+        return []
+    name = receipts.checkpoint["name"]
+    linked = []
+    for job in scheduler_rows:
+        match = pattern.fullmatch(job["id"])
+        if match is None:
+            continue
+        index = int(match[1])
+        if index in receipts.indices and job["name"] in (name, "%s[%d]" % (name, index)):
+            particle = directory / ("p%02d" % index) if receipts.stage == "wrf" else None
+            linked.append((job, parent, index, particle))
+    return linked
+
+
+def _generation_snapshot(item, row, scheduler_rows, scheduler, budget, dirs):
+    receipts = _GenerationReceipts(item, budget, dirs)
+    live_intent, workers = None, []
+    if receipts.phase == "running":
+        live_intent = receipts.current_intent()
+        workers = _campaign_workers(receipts, scheduler_rows, scheduler, row["id"], live_intent[0])
+    data = dict(generation=receipts.generation, generations=receipts.generations,
+                generationSize=receipts.size, attempt=receipts.context["run"])
+    states = {job["state"] for job, _, _, _ in workers}
+    if receipts.phase == "failed":
+        data["state"] = "failed"
+    elif item.get("paused"):
+        data["state"] = "paused"
+    elif receipts.phase == "running":
+        for state in ("running", "queued", "paused"):
+            if state in states:
+                data["state"] = state
+                break
+    try:
+        accepted, generation_done, stamp, degraded = receipts.counts(live_intent)
+    except _CAMPAIGN_ERRORS:
+        data["note"] = "计分或验收记录待核实"
+    else:
+        done = (receipts.generation - 1) * receipts.size + generation_done
+        total = receipts.size * receipts.generations
+        data.update(accepted=accepted, generationDone=generation_done, done=done, total=total,
+                    stamp=stamp, progress=done / total,
+                    note="部分实时计分记录待核实" if degraded else "计分进度 · 科研验收另行核实")
+        if receipts.phase == "finished":
+            reason = receipts.checkpoint.get("stop_reason")
+            if (receipts.stage == "wrf" and accepted == receipts.generation * receipts.size
+                    and isinstance(reason, str) and reason.strip()):
+                data.update(state="completed", note="调度结束 · 科研验收另行核实")
+            else:
+                data["note"] = "结束记录待核实"
+    # Preserve a separate check for array identity even if historical verification
+    # uses up its budget. Reopen by path to detect replacement of the campaign root.
+    confirm = {"reads": 1, "bytes": 1024 * 1024, "deadline": time.monotonic() + 1}
+    if _campaign_json(receipts.path, confirm)[1] != receipts.digest:
+        return []
+    row.update(data)
+    return workers
+
+
+def _campaign_wrf_path(particle):
+    fd = _open_work_dir(str(particle))
+    try:
+        if os.fstat(fd).st_uid != os.getuid():
+            return None
+        try:
+            entries = os.scandir(fd)
+        except TypeError:
+            # Python 3.6 on Linux lacks the fd form of scandir.
+            entries = os.scandir("/proc/self/fd/%d" % fd)
+        name = None
+        with entries:
+            for count, entry in enumerate(entries):
+                if count >= 64:
+                    return None
+                if re.fullmatch(r"wrf-attempt-[A-Za-z0-9_-]{1,64}", entry.name):
+                    if name is not None or not entry.is_dir(follow_symlinks=False):
+                        return None
+                    name = entry.name
+        return str(particle / name / "wrf") if name is not None else None
+    finally:
+        os.close(fd)
+
+
+def _link_campaign_workers(workers, rows, config):
+    if not workers:
+        return
+    claims = Counter(job["id"] for job, _, _, _ in workers)
+    row_counts = Counter(job["id"] for job in rows)
+    paths = {}
+    for job in rows:
+        if job["state"] not in ("running", "paused"):
+            continue
+        for cwd in (job.get("cwd"), config.get("wrf", {}).get(job["id"])):
+            if isinstance(cwd, str) and cwd.startswith("/") and ".." not in cwd.split("/"):
+                path = os.path.normpath("/" + cwd.lstrip("/"))
+                paths.setdefault(path, set()).add(job["id"])
+    fresh, remaining = config.get("_campaign_wrf", ({}, 0))
+    if "wrf" not in config.get("plugins", ("wrf",)):
+        remaining = 0
+    for job, parent, index, particle in workers:
+        if claims[job["id"]] != 1 or row_counts[job["id"]] != 1:
+            continue
+        job.update(parentId=parent, unitIndex=index, role="worker")
+        if job.get("progressBasis") == "wrf":
+            for key in ("progressBasis", "done", "total", "stamp"):
+                job.pop(key, None)
+        if particle is None or "done" in job or "total" in job:
+            continue
+        job["progressBasis"] = "wrf"
+        if job["id"] not in fresh or remaining <= 0:
+            continue
+        remaining -= 1
+        try:
+            path = _campaign_wrf_path(particle)
+            if path is not None and paths.get(path, set()) <= {job["id"]}:
+                progress = _wrf(path, fresh[job["id"]], owned=True)
+                if progress:
+                    job.update(progress, progressBasis="wrf")
+        except _CAMPAIGN_ERRORS:
+            continue
+
+
 def _campaigns(rows, config):
+    scheduler_rows = tuple(rows)
+    workers = []
+    budget = {"reads": 26000, "bytes": 64 * 1024 * 1024, "deadline": time.monotonic() + 20}
+    campaign_names = Counter(item["name"] for item in config.get("campaigns", []))
+    roots = {}
+    for item in config.get("campaigns", []):
+        if item.get("receiptLayout") == "generation-v1":
+            try:
+                path = Path(item["path"]).expanduser()
+                if path.is_absolute() and ".." not in path.parts:
+                    roots[item["name"]] = "/" + str(path.parent).lstrip("/")
+            except (TypeError, ValueError, KeyError, RuntimeError):
+                pass
+    root_claims = Counter(roots.values())
     for item in config.get("campaigns", []):
         # Estimate work units from an ordered generation checkpoint. Never certify results.
         name = item["name"]
         row = dict(id="@"+name, name=name, state="unknown", note="无法核实检查点")
         rows.append(row)
+        if "receiptLayout" in item:
+            if (item["receiptLayout"] == "generation-v1" and campaign_names[name] == 1
+                    and root_claims[roots.get(name)] == 1):
+                dirs = OrderedDict()
+                try:
+                    workers.extend(_generation_snapshot(item, row, scheduler_rows,
+                                                         config.get("detected"), budget, dirs))
+                except _CAMPAIGN_ERRORS:
+                    pass
+                finally:
+                    for fd in dirs.values():
+                        os.close(fd)
+            continue
         try:
             data, stamp = small(Path(item["path"]))
             gen, size, limit = data["generation"], item["size"], item["generations"]
@@ -503,6 +922,7 @@ def _campaigns(rows, config):
                        note="第 %d/%d 代 · %d/%d · 检查点估算，未验收" % (gen, limit, done, size*limit))
         except (OSError, ValueError, KeyError, TypeError):
             pass
+    _link_campaign_workers(workers, scheduler_rows, config)
     return rows
 
 
@@ -533,6 +953,7 @@ def cycles(rows, config):
                     raise ValueError("inconsistent cycle")
                 if ts >= float(row["start_hint"]) and ts <= time.time():
                     recent.append(ts)
+            row.pop("progressBasis", None)
             row.update(done=len(times), total=len(stamps), stamp=ts, receipts=recent[-8:],
                        note="已发布 %d/%d 轮" % (len(times), len(stamps)))
         except (OSError, ValueError, KeyError, TypeError):

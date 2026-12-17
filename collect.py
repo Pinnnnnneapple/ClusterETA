@@ -14,8 +14,8 @@ import time
 from contextlib import contextmanager
 from pathlib import Path
 
-from identity import identify, label as label_job
-from predict import MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, enrich
+from identity import identify, label as label_job, link_groups
+from predict import MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, enrich, reset_wrf_samples
 from settings import ConfigError, LOCAL_BACKGROUND_HOST, data_dir, load_config, valid_target
 from sources import (
     _background_attempt, _background_binding, _background_hash, _background_verifier, background_rows,
@@ -338,14 +338,30 @@ def snapshot(config, db, fetch=remote):
                     if row["name"] in h.get("workloads", {}):
                         row["workload"] = h["workloads"][row["name"]]
                 identify(rows, h, cache, now)
+                link_groups(rows, h)
+                forecast_rows = [r for r in rows if r.get("role") not in {"group", "controller"}]
                 notes = [r.get("note") for r in rows]
                 history = copy.deepcopy(cache.get("history", {}))
-                enrich([r for r in rows if "receipts" not in r], history, now)
-                for r in rows:
+                enrich([r for r in forecast_rows if "receipts" not in r], history, now)
+                for r in forecast_rows:
                     if "receipts" in r:
                         r["progress"] = r["done"]/r["total"]
-                for r, note in zip(rows, notes):
                     receipt_forecast(r, now)
+                for r in rows:
+                    role = r.get("role")
+                    if role in {"group", "controller"}:
+                        for field in ("eta", "eta_samples", "eta_spread", "receipts"):
+                            r.pop(field, None)
+                    if role == "controller":
+                        for field in ("done", "total", "progress", "progressBasis", "stamp", "unitIndex"):
+                            r.pop(field, None)
+                    if role == "group":
+                        r.pop("progress", None)
+                        done, total = r.get("done"), r.get("total")
+                        if (type(done) in (int, float) and type(total) in (int, float)
+                                and 0 <= done <= total < math.inf and total > 0):
+                            r["progress"] = done / total
+                for r, note in zip(rows, notes):
                     if note and note != r.get("note"):
                         r["note"] = note + (" · "+r["note"] if r.get("note") else "")
                     limit, elapsed, eta = r.get("limit"), r.get("elapsed"), r.get("eta")
@@ -361,9 +377,13 @@ def snapshot(config, db, fetch=remote):
                           "SSH 连接失败" if str(exc) == "SSH" else
                           "找不到 SSH 客户端" if str(exc) == "SSH client missing" else "采集失败")
                 errors.append(label + " · " + reason)
+                reset_wrf_samples(cache.get("history", {}))
                 for row in cache.get("rows", []):
                     old = time.strftime("%m-%d %H:%M", time.localtime(cache["stamp"]))
-                    jobs.append(dict(row, state="stale", eta=None, note="上次更新 " + old))
+                    stale = dict(row, state="stale", eta=None, note="上次更新 " + old)
+                    stale.pop("eta_spread", None)
+                    stale.pop("eta_samples", None)
+                    jobs.append(stale)
             if h.get("backgroundTasks") and not isinstance(background, list):
                 errors.append(label + " · 后台任务读取失败")
             jobs.extend(background_snapshot(background, h, cache, time.time()))

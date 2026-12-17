@@ -60,8 +60,7 @@ def _record_progress(run, stamp, done, total):
     return None
 
 
-def _estimate_rate(run, now, done, total):
-    samples = run["samples"]
+def _estimate_rate(samples, now, done, total):
     if len(samples) < 3:
         return None
 
@@ -117,6 +116,8 @@ def _enrich_job(job, run, successful, now):
         job.pop(key, None)
 
     state = job["state"]
+    basis = job.get("progressBasis")
+    wrf = basis == "wrf"
     if state == "stalled":
         state = job["state"] = "running"
     attempt = job.get("attempt") or None
@@ -126,7 +127,9 @@ def _enrich_job(job, run, successful, now):
     previous_state = run.get("state")
     previous_attempt = run.get("attempt")
     previous_elapsed = run.get("elapsed")
-    if ((attempt is not None and previous_attempt is not None and attempt != previous_attempt)
+    if (((wrf or run.get("basis") == "wrf") and (
+            basis != run.get("basis") or attempt != previous_attempt))
+            or (attempt is not None and previous_attempt is not None and attempt != previous_attempt)
             or (state in {"running", "queued"} and previous_state in TERMINAL_STATES)
             or (state == "queued" and previous_state in {"running", "paused"})
             or (state == "running" and elapsed is not None and previous_elapsed is not None
@@ -135,6 +138,7 @@ def _enrich_job(job, run, successful, now):
         previous_state = None
     if attempt is not None:
         run["attempt"] = attempt
+    run["basis"] = basis
     if elapsed is not None:
         run["elapsed"] = elapsed
     if state != "unknown":
@@ -148,9 +152,9 @@ def _enrich_job(job, run, successful, now):
     if has_progress:
         job["progress"] = done / total
 
-    if state == "completed" and previous_state != "completed":
+    if state == "completed" and previous_state != "completed" and not wrf:
         _record_completion(run, job, successful, elapsed, stamp, now)
-    if state == "paused":
+    if state == "paused" or (wrf and state != "running"):
         _reset_progress(run)
     if state != "running":
         return
@@ -165,6 +169,8 @@ def _enrich_job(job, run, successful, now):
     elif has_progress and now - stamp > FRESH_SECONDS:
         note = "进度记录已过期"
     elif has_progress:
+        if wrf and run.get("samples") and stamp - run["samples"][-1][0] > FRESH_SECONDS:
+            _reset_progress(run)
         note = _record_progress(run, stamp, done, total)
         if note is None and done < total:
             flat_seconds = stamp - run["flat_since"]
@@ -172,9 +178,15 @@ def _enrich_job(job, run, successful, now):
                 job["state"] = "stalled"
                 job["note"] = f"已连续 {flat_seconds // 60:.0f} 分钟观察到进度未变"
                 return
-            eta = _estimate_rate(run, now, done, total)
+            samples = run["samples"]
+            if wrf:
+                samples = [sample for sample in samples if now - sample[0] <= FRESH_SECONDS]
+            eta = _estimate_rate(samples, now, done, total)
 
-    if eta is None and (not has_progress or done < total):
+    if wrf and (note or not has_progress):
+        _reset_progress(run)
+
+    if eta is None and not wrf and (not has_progress or done < total):
         source = "history"
         eta = _estimate_from_history(job, successful, elapsed)
         if eta is not None:
@@ -186,6 +198,12 @@ def _enrich_job(job, run, successful, now):
     if eta is not None:
         job["eta"] = eta
         run["prediction"] = {"at": now, "eta": eta, "elapsed": elapsed, "source": source}
+
+
+def reset_wrf_samples(history):
+    for run in history.get("runs", {}).values():
+        if run.get("basis") == "wrf":
+            _reset_progress(run)
 
 
 def enrich(jobs, history, now):

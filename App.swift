@@ -28,6 +28,10 @@ private let diagnostics = [
     "进度记录缺少时间":"Missing progress timestamp", "进度记录晚于当前时间":"Progress timestamp is in the future",
     "进度记录已过期":"Stale progress", "无法核实检查点":"Checkpoint unavailable",
     "检查点估算，未验收":"Checkpoint estimate, pending verification", "轮次记录待核实":"Cycle receipts unverified",
+    "计分或验收记录待核实":"Score or acceptance records need verification",
+    "部分实时计分记录待核实":"Some live score records need verification",
+    "计分进度":"Scoring progress", "科研验收另行核实":"Scientific acceptance tracked separately",
+    "调度结束":"Scheduling finished", "结束记录待核实":"Completion record needs verification",
     "最近一轮耗时异常，待核实":"Last cycle unusually slow", "本轮耗时超过近期中位数，等待新记录":"Cycle taking longer than usual. Waiting for an update.",
     "可能超时":"May time out", "预计耗时超过申请时限":"Forecast exceeds the time limit",
     "未检测到新进度":"No new progress", "已恢复并通过验收":"Recovered and verified"
@@ -112,18 +116,30 @@ struct Job: Decodable {
     let host: String
     let id: String
     let name: String
-    let state: String
+    private(set) var state: String
     let progress: Double?
-    let eta: Double?
+    private(set) var eta: Double?
     let elapsed: Double?
-    let note: String?
+    private(set) var note: String?
     let group: String?
     let project: String?
     let purpose: String?
-    let resolvedBy: String?
+    private(set) var resolvedBy: String?
     let retryOf: String?
+    let parentId: String?
+    let role: String?
+    let unitIndex: Int?
+    let progressBasis: String?
+    let generation: Int?
+    let generations: Int?
+    let generationSize: Int?
+    let generationDone: Int?
+    let accepted: Int?
+    let done: Double?
+    let total: Double?
 
     var key: [String] { [host, id] }
+    var parentKey: [String]? { parentId.map { [host, $0] } }
     var status: JobState {
         let reported = JobState(value: state)
         if reported == .failed && resolvedBy?.isEmpty == false { return .resolved }
@@ -136,8 +152,25 @@ struct Job: Decodable {
         status.isAlert || status == .unknown || (status == .stale && !isResolvedFailure)
     }
     var isSummary: Bool { id.hasPrefix("@") }
+    var isGroup: Bool { isSummary && role == "group" }
+    var isController: Bool { role == "controller" }
     var schedulerTitle: String { name.isEmpty ? id : name }
     var title: String {
+        if isGroup {
+            let name = self.name.trimmingCharacters(in: .whitespacesAndNewlines)
+            let project = self.project?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let batch: String
+            if id.hasPrefix("@array:") {
+                let base = id.dropFirst("@array:".count)
+                batch = name.isEmpty || name == base ? "#\(base)" : "#\(base) \(name)"
+            } else {
+                batch = name.isEmpty ? id : name
+            }
+            if let project, !project.isEmpty, project != name, project != batch {
+                return "\(batch) · \(project)"
+            }
+            return batch
+        }
         let parts = [project, purpose ?? schedulerTitle].compactMap { label -> String? in
             guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else { return nil }
             return label
@@ -145,8 +178,39 @@ struct Job: Decodable {
         return parts.isEmpty ? schedulerTitle : parts.joined(separator: " · ")
     }
     var fraction: Double? {
-        guard let progress, progress.isFinite else { return nil }
+        guard !isController, let progress, progress.isFinite else { return nil }
         return min(1, max(0, progress))
+    }
+
+    var remainingSeconds: Double? {
+        guard !isController, status == .running, let eta, eta.isFinite, eta >= 0 else { return nil }
+        return eta
+    }
+
+    var unitLabel: String? {
+        unitIndex.map { tr("单元 #\($0)", "Unit #\($0)") }
+    }
+
+    var roleLabel: String? {
+        switch role {
+        case "worker": tr("计算作业", "Worker")
+        case "controller": tr("控制器", "Controller")
+        default: nil
+        }
+    }
+
+    func cumulativeCount(_ value: Double) -> String {
+        let format = FloatingPointFormatStyle<Double>.number.precision(.fractionLength(0...2))
+        let count = value.formatted(format)
+        return total.map { "\(count)/\($0.formatted(format))" } ?? count
+    }
+
+    var computedCount: String? {
+        guard let done else { return nil }
+        let count = cumulativeCount(done)
+        guard let fraction else { return count }
+        let percentage = fraction.formatted(.percent.precision(.fractionLength(1)))
+        return "\(count) · \(percentage)"
     }
 
     var location: String {
@@ -155,6 +219,51 @@ struct Job: Decodable {
     }
 
     static func location(host: String, id: String) -> String { "\(host) · \(id)" }
+
+    func markedStale() -> Self {
+        var job = self
+        job.state = "stale"
+        job.eta = nil
+        job.note = tr("刷新失败 · 上次记录", "Refresh failed · Last known data")
+        if id.hasPrefix("bg-"), resolvedBy?.hasPrefix("bg-") == true {
+            job.resolvedBy = nil
+        }
+        return job
+    }
+}
+
+struct JobSection: Identifiable {
+    let job: Job
+    let children: [Job]
+
+    var id: [String] { job.key }
+    var workers: [Job] { children.filter { $0.role == "worker" } }
+    var controllers: [Job] { children.filter(\.isController) }
+    var alertCount: Int { children.count { $0.requiresAttention } }
+    var activeUnits: [Job] {
+        workers
+            .filter { $0.status == .running && $0.unitIndex != nil }
+            .sorted { first, second in
+                if first.unitIndex != second.unitIndex {
+                    return (first.unitIndex ?? 0) < (second.unitIndex ?? 0)
+                }
+                return first.id.localizedStandardCompare(second.id) == .orderedAscending
+            }
+    }
+
+    static func partition(_ jobs: [Job]) -> [Self] {
+        let parents = Set(jobs.filter(\.isGroup).map(\.key))
+        var children: [[String]: [Job]] = [:]
+        var roots: [Job] = []
+        for job in jobs {
+            if !job.isGroup, let parent = job.parentKey, parents.contains(parent) {
+                children[parent, default: []].append(job)
+            } else {
+                roots.append(job)
+            }
+        }
+        return roots.map { Self(job: $0, children: children[$0.key] ?? []) }
+    }
 }
 
 struct Snapshot: Decodable {
@@ -305,7 +414,12 @@ final class Monitor: ObservableObject {
         } ?? []
     }
 
-    var compactJobs: [Job] { jobs.filter { !$0.isResolvedFailure } }
+    var sections: [JobSection] { JobSection.partition(jobs) }
+
+    var compactJobs: [JobSection] {
+        let visible = sections.filter { !$0.job.isResolvedFailure }
+        return visible.filter { $0.alertCount > 0 } + visible.filter { $0.alertCount == 0 }
+    }
 
     var attentionCount: Int {
         snapshot?.jobs.count { !$0.isSummary && $0.requiresAttention } ?? 0
@@ -339,13 +453,7 @@ final class Monitor: ObservableObject {
             } catch {
                 refreshError = error.localizedDescription
                 if !isDemo, let previous = snapshot {
-                    let rows = previous.jobs.map { job in
-                        Job(host: job.host, id: job.id, name: job.name, state: "stale",
-                            progress: job.progress, eta: nil, elapsed: job.elapsed,
-                            note: tr("刷新失败 · 上次记录", "Refresh failed · Last known data"), group: job.group,
-                            project: job.project, purpose: job.purpose,
-                            resolvedBy: job.id.hasPrefix("bg-") && job.resolvedBy?.hasPrefix("bg-") == true ? nil : job.resolvedBy, retryOf: job.retryOf)
-                    }
+                    let rows = previous.jobs.map { $0.markedStale() }
                     snapshot = Snapshot(updated: previous.updated, jobs: rows, errors: [])
                 }
             }
@@ -547,7 +655,9 @@ struct JobDetailRow: View {
                     .font(.callout.weight(.semibold))
                     .lineLimit(1)
                     .help(job.title)
-                Text(job.title == job.schedulerTitle || job.name.isEmpty ? job.location : "\(job.location) · \(job.name)")
+                let identity = [job.roleLabel, job.unitLabel, job.location,
+                                job.title == job.schedulerTitle || job.name.isEmpty ? nil : job.name]
+                Text(identity.compactMap { $0 }.joined(separator: " · "))
                     .font(.caption)
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
@@ -569,7 +679,8 @@ struct JobDetailRow: View {
             VStack(alignment: .trailing, spacing: 6) {
                 HStack(spacing: 7) {
                     if let value = job.fraction {
-                        Text(value.formatted(.percent.precision(.fractionLength(0))))
+                        let percent = value.formatted(.percent.precision(.fractionLength(0)))
+                        Text(job.progressBasis == "wrf" ? "WRF \(percent)" : percent)
                             .font(.caption.weight(.semibold))
                             .monospacedDigit()
                     }
@@ -578,7 +689,7 @@ struct JobDetailRow: View {
                 if let value = job.fraction {
                     ProgressStrip(value: value, color: job.status.color)
                 }
-                if let remaining = job.eta, job.status == .running {
+                if let remaining = job.remainingSeconds {
                     Remaining(deadline: asOf.addingTimeInterval(remaining))
                     let finish = asOf.addingTimeInterval(remaining).formatted(.dateTime.month().day().hour().minute())
                     Text(tr("预计 \(finish)", "ETA \(finish)"))
@@ -621,6 +732,173 @@ struct JobDetailRow: View {
     }
 }
 
+struct JobGroupRow: View {
+    let asOf: Date
+    let section: JobSection
+    let visibleChildren: [Job]
+    let availableJobKeys: Set<[String]>
+    @Binding var isExpanded: Bool
+    let showRelatedJob: (String) -> Void
+
+    private var job: Job { section.job }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 9) {
+            HStack(alignment: .center, spacing: 8) {
+                if visibleChildren.isEmpty {
+                    groupTitle
+                } else {
+                    Button {
+                        isExpanded.toggle()
+                    } label: {
+                        HStack(spacing: 8) {
+                            Image(systemName: isExpanded ? "chevron.down" : "chevron.right")
+                                .font(.caption2.weight(.semibold))
+                                .frame(width: 10)
+                                .foregroundStyle(.secondary)
+                                .accessibilityHidden(true)
+                            groupTitle
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .accessibilityHint(isExpanded ? tr("收起作业", "Collapse jobs") : tr("展开作业", "Expand jobs"))
+                }
+                Spacer(minLength: 0)
+                StatePill(state: job.status)
+            }
+            groupProgress
+            groupActivity
+            if let note = job.note, !note.isEmpty {
+                Text(translatedNote(note))
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                    .textSelection(.enabled)
+            }
+            if isExpanded {
+                ForEach(visibleChildren, id: \.key) { child in
+                    JobDetailRow(asOf: asOf, job: child, availableJobKeys: availableJobKeys, showRelatedJob: showRelatedJob)
+                }
+            }
+        }
+        .padding(12)
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line)
+        }
+    }
+
+    private var groupTitle: some View {
+        HStack(spacing: 8) {
+            Image(systemName: "square.stack.3d.up")
+                .foregroundStyle(Palette.teal)
+                .accessibilityHidden(true)
+            VStack(alignment: .leading, spacing: 2) {
+                Text(job.title)
+                    .font(.callout.weight(.semibold))
+                    .lineLimit(1)
+                    .help(job.title)
+                Text(job.host)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+        }
+    }
+
+    private var groupProgress: some View {
+        VStack(alignment: .leading, spacing: 5) {
+            HStack(alignment: .firstTextBaseline, spacing: 10) {
+                if let generation = job.generation {
+                    let position = job.generations.map { "\(generation)/\($0)" } ?? "\(generation)"
+                    Text(tr("第 \(position) 代", "Gen \(position)"))
+                }
+                if let done = job.generationDone, let size = job.generationSize {
+                    Text(tr("本代 \(done)/\(size)", "This gen \(done)/\(size)"))
+                }
+                if let count = job.computedCount {
+                    Text(tr("已计算 \(count)", "Computed \(count)"))
+                }
+                if let accepted = job.accepted {
+                    let count = job.cumulativeCount(Double(accepted))
+                    Text(tr("已验收 \(count)", "Accepted \(count)"))
+                }
+            }
+            .font(.caption)
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+            if let value = job.fraction {
+                ProgressStrip(value: value, color: job.status.color)
+            }
+            if let eta = job.remainingSeconds {
+                HStack(spacing: 6) {
+                    Text(tr("整组剩余", "Group remaining")).foregroundStyle(.secondary)
+                    Remaining(deadline: asOf.addingTimeInterval(eta))
+                }
+                .font(.caption)
+            }
+        }
+    }
+
+    private var groupActivity: some View {
+        VStack(alignment: .leading, spacing: 6) {
+            let workers = section.workers
+            if !workers.isEmpty {
+                let running = workers.count { $0.status == .running }
+                let queued = workers.count { $0.status == .queued }
+                let failed = workers.count { $0.status == .failed }
+                let attention = workers.count { $0.status != .failed && $0.requiresAttention }
+                HStack(spacing: 8) {
+                    Text(tr("计算作业", "Workers"))
+                        .foregroundStyle(.secondary)
+                    Text(tr("\(running) 运行", "\(running) running"))
+                    Text(tr("\(queued) 排队", "\(queued) queued"))
+                    Text(tr("\(failed) 失败", "\(failed) failed"))
+                        .foregroundStyle(failed > 0 ? .red : .secondary)
+                    if attention > 0 {
+                        Label(tr("\(attention) 需关注", "\(attention) need attention"), systemImage: "exclamationmark.circle")
+                            .foregroundStyle(.orange)
+                    }
+                }
+            }
+            ForEach(section.controllers, id: \.key) { controller in
+                HStack(spacing: 6) {
+                    Text(tr("控制器", "Controller"))
+                        .foregroundStyle(.secondary)
+                    Text(controller.status.label)
+                        .foregroundStyle(controller.status.color)
+                }
+            }
+            let units = section.activeUnits
+            ForEach(units.prefix(2), id: \.key) { unit in
+                HStack(spacing: 6) {
+                    Text(unit.unitLabel ?? unit.location)
+                    if unit.progressBasis == "wrf" {
+                        Text("WRF").foregroundStyle(.secondary)
+                        if let value = unit.fraction {
+                            Text(value.formatted(.percent.precision(.fractionLength(0))))
+                        } else {
+                            Text(tr("进度未知", "Progress unknown")).foregroundStyle(.secondary)
+                        }
+                        if let eta = unit.remainingSeconds {
+                            Remaining(deadline: asOf.addingTimeInterval(eta))
+                        }
+                    } else {
+                        Text(tr("进度未知", "Progress unknown")).foregroundStyle(.secondary)
+                    }
+                }
+                .monospacedDigit()
+            }
+            if units.count > 2 {
+                Text(tr("另有 \(units.count - 2) 个单元运行中", "\(units.count - 2) more units running"))
+                    .foregroundStyle(.secondary)
+            }
+        }
+        .font(.caption)
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+}
+
 enum Filter: CaseIterable, Identifiable {
     case all, active, queued, attention, completed, resolved
 
@@ -649,6 +927,23 @@ enum Filter: CaseIterable, Identifiable {
     }
 }
 
+extension JobSection {
+    func matchingChildren(needle: String, filter: Filter) -> [Job]? {
+        func matches(_ job: Job) -> Bool {
+            if needle.isEmpty { return true }
+            return [job.title, job.name, job.location, job.id, job.group, job.purpose, job.note,
+                    job.isGroup ? tr("作业组", "Job group") : nil,
+                    job.resolvedBy, job.retryOf, job.unitLabel, job.roleLabel, job.status.label].contains {
+                $0?.localizedCaseInsensitiveContains(needle) == true
+            }
+        }
+
+        let parentMatches = matches(job)
+        let visible = children.filter { filter.includes($0) && (parentMatches || matches($0)) }
+        return (parentMatches && filter.includes(job)) || !visible.isEmpty ? visible : nil
+    }
+}
+
 struct Dashboard: View {
     @ObservedObject var monitor: Monitor
     let toggleDesktop: () -> Void
@@ -656,20 +951,27 @@ struct Dashboard: View {
     let refresh: () -> Void
     @State private var query = ""
     @State private var filter: Filter = .all
+    @State private var groupExpansion: [[String]: Bool] = [:]
 
-    private var matchingJobs: [Job] {
-        let needle = query.trimmingCharacters(in: .whitespacesAndNewlines)
-        return monitor.jobs.filter { job in
-            guard filter.includes(job) else { return false }
-            if needle.isEmpty || job.location.localizedCaseInsensitiveCompare(needle) == .orderedSame { return true }
-            return [job.title, job.name, job.host, job.id, job.group, job.note, job.resolvedBy, job.retryOf].contains {
-                $0?.localizedCaseInsensitiveContains(needle) == true
+    private var needle: String { query.trimmingCharacters(in: .whitespacesAndNewlines) }
+    private var isFiltering: Bool { !needle.isEmpty || filter != .all }
+
+    private var matchingSections: [(section: JobSection, children: [Job])] {
+        monitor.sections.compactMap { section in
+            section.matchingChildren(needle: needle, filter: filter).map { children in
+                (section, children)
             }
         }
     }
 
+    private func revealJob(_ location: String) {
+        filter = .all
+        query = location
+    }
+
     var body: some View {
-        let jobs = matchingJobs
+        let sections = matchingSections
+        let asOf = monitor.updateDate ?? Date()
         let availableJobKeys = Set(monitor.snapshot?.jobs.map(\.key) ?? [])
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 15) {
@@ -755,7 +1057,7 @@ struct Dashboard: View {
                         .padding(10)
                         .background(.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    if jobs.isEmpty {
+                    if sections.isEmpty {
                         Text(emptyMessage)
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -763,10 +1065,19 @@ struct Dashboard: View {
                             .padding(.vertical, 28)
                     }
                     LazyVStack(spacing: 7) {
-                        ForEach(jobs, id: \.key) { job in
-                            JobDetailRow(asOf: monitor.updateDate ?? Date(), job: job, availableJobKeys: availableJobKeys) { location in
-                                filter = .all
-                                query = location
+                        ForEach(sections, id: \.section.id) { section, children in
+                            if section.job.isGroup {
+                                JobGroupRow(
+                                    asOf: asOf, section: section, visibleChildren: children,
+                                    availableJobKeys: availableJobKeys,
+                                    isExpanded: Binding(
+                                        get: { groupExpansion[section.id] ?? isFiltering },
+                                        set: { groupExpansion[section.id] = $0 }
+                                    ),
+                                    showRelatedJob: revealJob
+                                )
+                            } else {
+                                JobDetailRow(asOf: asOf, job: section.job, availableJobKeys: availableJobKeys, showRelatedJob: revealJob)
                             }
                         }
                     }
@@ -779,6 +1090,8 @@ struct Dashboard: View {
         .frame(minWidth: 570, minHeight: 390)
         .tint(Palette.teal)
         .id(monitor.interfaceLanguage)
+        .onChange(of: query) { groupExpansion.removeAll() }
+        .onChange(of: filter) { groupExpansion.removeAll() }
     }
 
     private var emptyMessage: String {
@@ -792,20 +1105,37 @@ struct Dashboard: View {
 
 struct CompactJob: View {
     let asOf: Date
-    let job: Job
+    let section: JobSection
+
+    private var job: Job { section.job }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(job.status.color).frame(width: 6, height: 6)
                     .accessibilityHidden(true)
-                Text(job.title).lineLimit(1)
+                Text(job.title).lineLimit(1).truncationMode(.middle)
                     .help("\(job.title) · \(job.location)")
                 Spacer(minLength: 2)
-                if let eta = job.eta, job.status == .running {
+                if section.alertCount > 0 {
+                    Label("\(section.alertCount)", systemImage: "exclamationmark.circle.fill")
+                        .foregroundStyle(.orange)
+                        .help(tr("\(section.alertCount) 个作业需关注", "\(section.alertCount) jobs need attention"))
+                        .accessibilityLabel(tr("\(section.alertCount) 个作业需关注", "\(section.alertCount) jobs need attention"))
+                        .fixedSize()
+                }
+                if let eta = job.remainingSeconds, !job.isGroup {
                     Remaining(deadline: asOf.addingTimeInterval(eta))
                 }
-                if let progress = job.fraction, job.status == .running {
+                if job.isGroup, let count = job.computedCount {
+                    let label = tr("已计算 \(count)", "Computed \(count)")
+                    Text(count)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                        .fixedSize()
+                        .help(label)
+                        .accessibilityLabel(label)
+                } else if let progress = job.fraction, job.status == .running {
                     Text(progress.formatted(.percent.precision(.fractionLength(0))))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
@@ -817,12 +1147,41 @@ struct CompactJob: View {
                         .fixedSize()
                 }
             }
+            if job.isGroup {
+                groupActivity
+            }
             if let progress = job.fraction {
                 ProgressStrip(value: progress, color: job.status.color)
             }
         }
         .font(.caption)
         .accessibilityElement(children: .combine)
+    }
+
+    @ViewBuilder
+    private var groupActivity: some View {
+        let units = section.activeUnits
+        if let unit = units.first, let label = unit.unitLabel {
+            HStack(spacing: 6) {
+                Text(label)
+                if unit.progressBasis == "wrf", let fraction = unit.fraction {
+                    Text("WRF \(fraction.formatted(.percent.precision(.fractionLength(0))))")
+                    if let eta = unit.remainingSeconds {
+                        Remaining(deadline: asOf.addingTimeInterval(eta))
+                    }
+                }
+                if units.count > 1 {
+                    Text("+\(units.count - 1)")
+                }
+            }
+            .monospacedDigit()
+            .foregroundStyle(.secondary)
+        } else if let eta = job.remainingSeconds {
+            Remaining(deadline: asOf.addingTimeInterval(eta))
+        } else if job.status == .stale, job.computedCount != nil {
+            Text(job.status.label)
+                .foregroundStyle(.secondary)
+        }
     }
 }
 
@@ -878,8 +1237,8 @@ struct MenuView: View {
                 if !jobs.isEmpty {
                     Divider()
                     VStack(spacing: 8) {
-                        ForEach(jobs, id: \.key) { job in
-                            CompactJob(asOf: monitor.updateDate ?? Date(), job: job)
+                        ForEach(jobs) { section in
+                            CompactJob(asOf: monitor.updateDate ?? Date(), section: section)
                         }
                     }
                 }
@@ -920,10 +1279,10 @@ struct DesktopView: View {
     let hide: () -> Void
 
     static let width: CGFloat = 310
-    static func height(isDemo: Bool) -> CGFloat { isDemo ? 237 : 204 }
+    static func height(isDemo: Bool) -> CGFloat { isDemo ? 307 : 274 }
 
-    private var featuredJobs: [Job] {
-        Array(monitor.compactJobs.filter { $0.status != .completed }.prefix(3))
+    private var featuredJobs: [JobSection] {
+        Array(monitor.compactJobs.filter { $0.job.status != .completed || $0.alertCount > 0 }.prefix(3))
     }
 
     var body: some View {
@@ -960,20 +1319,23 @@ struct DesktopView: View {
             }
             .monospacedDigit()
             Divider()
-            VStack(spacing: 7) {
-                ForEach(featuredJobs, id: \.key) { job in
-                    CompactJob(asOf: monitor.updateDate ?? Date(), job: job)
+            ScrollView {
+                VStack(spacing: 7) {
+                    ForEach(featuredJobs) { section in
+                        CompactJob(asOf: monitor.updateDate ?? Date(), section: section)
+                    }
+                    if featuredJobs.isEmpty {
+                        Text(monitor.collecting
+                             ? (monitor.isDemo ? tr("正在加载演示数据…", "Loading demo data…") : tr("正在采集…", "Collecting…"))
+                             : tr("暂无进行中的任务", "No active jobs"))
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                    }
                 }
-                if featuredJobs.isEmpty {
-                    Text(monitor.collecting
-                         ? (monitor.isDemo ? tr("正在加载演示数据…", "Loading demo data…") : tr("正在采集…", "Collecting…"))
-                         : tr("暂无进行中的任务", "No active jobs"))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                }
+                .padding(.trailing, 4)
             }
-            Spacer(minLength: 0)
+            .scrollBounceBehavior(.basedOnSize)
             HStack {
                 UpdateLabel(monitor: monitor)
                 Spacer()

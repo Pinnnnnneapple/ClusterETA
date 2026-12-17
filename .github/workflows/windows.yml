@@ -43,7 +43,7 @@ jobs:
           python-version: '3.12'
           architecture: x64
       - run: python -m pip install -r packaging/windows/requirements.txt
-      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_background test_background_collect test_win_background
+      - run: python -B -m unittest test_public test_setup test_win_setup test_win_start test_windows_ui test_identity test_predict test_groups test_background test_background_collect test_win_background
       - shell: pwsh
         run: ./packaging/windows/build.ps1
       - shell: pwsh

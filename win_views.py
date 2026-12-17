@@ -6,11 +6,11 @@ from datetime import datetime
 from html import escape
 from pathlib import Path
 
-from PySide6.QtCore import QAbstractTableModel, QModelIndex, QPoint, QSortFilterProxyModel, Qt, Signal
-from PySide6.QtGui import QColor, QIcon, QPalette
+from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QSignalBlocker, QSortFilterProxyModel, Qt, Signal
+from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QProgressBar, QPushButton, QTableView, QVBoxLayout, QWidget,
+    QLineEdit, QProgressBar, QPushButton, QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
 
 from predict import FRESH_SECONDS
@@ -39,6 +39,10 @@ DIAGNOSTICS = {
     "进度记录晚于当前时间": "Progress timestamp is in the future",
     "进度记录已过期": "Stale progress", "无法核实检查点": "Checkpoint unavailable",
     "检查点估算，未验收": "Checkpoint estimate, pending verification",
+    "计分或验收记录待核实": "Score or acceptance records need verification",
+    "部分实时计分记录待核实": "Some live score records need verification",
+    "计分进度": "Scoring progress", "科研验收另行核实": "Scientific acceptance tracked separately",
+    "调度结束": "Scheduling finished", "结束记录待核实": "Completion record needs verification",
     "轮次记录待核实": "Cycle receipts unverified", "最近一轮耗时异常，待核实": "Last cycle unusually slow",
     "本轮耗时超过近期中位数，等待新记录": "Cycle taking longer than usual; waiting for an update",
     "可能超时": "May time out", "预计耗时超过申请时限": "Forecast exceeds the time limit",
@@ -84,6 +88,8 @@ def number(value):
 
 
 def fraction(job):
+    if job.get("role") == "controller":
+        return None
     progress = number(job.get("progress"))
     return None if progress is None else min(1, max(0, progress))
 
@@ -105,6 +111,23 @@ def job_key(job):
 
 def attention(job):
     return state_of(job) in {"failed", "stalled", "stale", "unknown"}
+
+
+def is_group(job):
+    return job["id"].startswith("@") and job.get("role") == "group"
+
+
+def partition_jobs(jobs):
+    children = {job_key(job): [] for job in jobs if is_group(job)}
+    roots = []
+    for job in jobs:
+        parent_id = job.get("parentId")
+        parent = (job["host"], parent_id) if isinstance(parent_id, str) else None
+        if parent in children and not is_group(job):
+            children[parent].append(job)
+        else:
+            roots.append(job)
+    return roots, children
 
 
 def parse_snapshot(data):
@@ -142,7 +165,7 @@ def current_snapshot(snapshot, now):
 def remaining(job, updated, now):
     eta = number(job.get("eta"))
     age = now - updated
-    if state_of(job) != "running" or eta is None or not 0 <= age <= FRESH_SECONDS:
+    if job.get("role") == "controller" or state_of(job) != "running" or eta is None or not 0 <= age <= FRESH_SECONDS:
         return None
     return eta - age if 0 < eta - age < 1_000_000_000 else None
 
@@ -185,8 +208,31 @@ def display(job, field, zh, demo=False):
     if not isinstance(value, str) or not value:
         return MISSING
     if field == "purpose" and not zh:
+        if is_group(job) and value == "作业组":
+            return "Job group"
         return PURPOSE_LABELS.get(value, value)
     return DEMO_LABELS.get(value, value) if demo and zh else value
+
+
+def group_batch(job):
+    name = job["name"].strip()
+    identifier = job["id"]
+    if identifier.startswith("@array:"):
+        base = identifier.removeprefix("@array:")
+        return f"#{base} {name}" if name and name != base else f"#{base}"
+    return name or identifier
+
+
+def job_title(job, zh, demo):
+    if not is_group(job):
+        return " · ".join(display(job, field, zh, demo) for field in ("project", "purpose"))
+    batch = group_batch(job)
+    project = job.get("project")
+    if isinstance(project, str):
+        project = project.strip()
+        if project and project not in (job["name"].strip(), batch):
+            return f"{batch} · {project}"
+    return batch
 
 
 def notes_for(job, zh, has_eta):
@@ -200,6 +246,78 @@ def notes_for(job, zh, has_eta):
     if job["state"] == "stale":
         parts.insert(0, tr(zh, "上次记录，仅供参考", "Last known data; not a current reading"))
     return " · ".join(diagnostic(part, zh) for part in parts if part)
+
+
+def unit_label(job, zh):
+    unit = job.get("unitIndex")
+    return tr(zh, f"单元 #{unit}", f"Unit #{unit}") if type(unit) is int else ""
+
+
+def group_lines(job, children, zh, updated, now, max_units):
+    lines = []
+    generation, generations = number(job.get("generation")), number(job.get("generations"))
+    gen_done, gen_size = number(job.get("generationDone")), number(job.get("generationSize"))
+    position = []
+    if generation is not None:
+        value = f"{generation:g}/{generations:g}" if generations is not None else f"{generation:g}"
+        position.append(tr(zh, f"第 {value} 代", f"Gen {value}"))
+    if gen_done is not None and gen_size is not None:
+        position.append(tr(zh, f"本代 {gen_done:g}/{gen_size:g}", f"This gen {gen_done:g}/{gen_size:g}"))
+    if position:
+        lines.append(" · ".join(position))
+
+    counts = []
+    total = number(job.get("total"))
+    computed = fraction(job)
+    for field, names in (("done", ("已计算", "Computed")), ("accepted", ("已验收", "Accepted"))):
+        count = number(job.get(field))
+        if count is not None:
+            value = f"{count:g}/{total:g}" if total is not None else f"{count:g}"
+            if field == "done" and computed is not None:
+                value += f" ({computed:.1%})"
+            counts.append(f"{tr(zh, *names)} {value}")
+        elif field == "done" and computed is not None:
+            counts.append(f"{tr(zh, *names)} {computed:.1%}")
+    eta = remaining(job, updated, now)
+    if eta is not None:
+        counts.append(tr(zh, "整组剩余", "Group ETA") + " " + duration(eta, zh))
+    if counts:
+        lines.append(" · ".join(counts))
+
+    workers = [child for child in children if child.get("role") == "worker"]
+    if workers:
+        states = [state_of(child) for child in workers]
+        running, queued, failed = (states.count(state) for state in ("running", "queued", "failed"))
+        lines.append(tr(zh, f"{running} 运行 · {queued} 排队 · {failed} 失败",
+                        f"{running} running · {queued} queued · {failed} failed"))
+    alerts = sum(attention(child) and state_of(child) != "failed" for child in workers)
+    alerts += sum(attention(child) for child in children if child.get("role") not in ("worker", "controller"))
+    controllers = sorted({state_of(child) for child in children if child.get("role") == "controller"},
+                         key=STATE_ORDER.__getitem__)
+    activity = []
+    if alerts:
+        activity.append(tr(zh, f"{alerts} 项需关注", f"{alerts} need attention"))
+    if controllers:
+        activity.append(tr(zh, "控制器", "Controller") + " " + "/".join(state_label(state, zh) for state in controllers))
+    if activity:
+        lines.append(" · ".join(activity))
+
+    units = sorted((child for child in workers if state_of(child) == "running" and type(child.get("unitIndex")) is int),
+                   key=lambda child: (child["unitIndex"], natural_key(child["id"])))
+    for unit in units[:max_units]:
+        wrf = unit.get("progressBasis") == "wrf"
+        progress = fraction(unit) if wrf else None
+        eta = remaining(unit, updated, now) if wrf else None
+        value = f"{progress:.0%}" if progress is not None else tr(zh, "进度未知", "Progress unknown")
+        parts = [unit_label(unit, zh), f"WRF {value}" if wrf else value]
+        if eta is not None:
+            parts.append(tr(zh, "剩余", "ETA") + " " + duration(eta, zh))
+        lines.append(" · ".join(parts))
+    if len(units) > max_units:
+        extra = len(units) - max_units
+        unit = "unit" if extra == 1 else "units"
+        lines.append(tr(zh, f"另有 {extra} 个单元运行中", f"{extra} more {unit} running"))
+    return lines
 
 
 def make_icon():
@@ -239,7 +357,7 @@ def apply_theme(app, dark):
         QPushButton:focus, QLineEdit:focus {{ border: 1px solid {accent}; }}
         QPushButton:hover:enabled {{ background: {selected}; }}
         QPushButton[primary="true"] {{ background: {selected}; font-weight: 700; }}
-        QTableView {{ border: 1px solid {line}; border-radius: 6px; gridline-color: {line}; }}
+        QTreeView {{ border: 1px solid {line}; border-radius: 6px; }}
         QHeaderView::section {{ background: {panel}; padding: 7px 6px; border: none;
                                border-bottom: 1px solid {line}; }}
         QProgressBar {{ border: none; background: {line}; border-radius: 3px; min-height: 5px; max-height: 5px; }}
@@ -289,28 +407,63 @@ def update_text(snapshot, busy, zh):
     return tr(zh, f"上次采集 {stamp}", f"Last collected {stamp}")
 
 
-class JobsModel(QAbstractTableModel):
+class JobsModel(QAbstractItemModel):
     sort_role = Qt.ItemDataRole.UserRole + 1
 
     def __init__(self, parent):
         super().__init__(parent)
-        self.jobs = []
+        self.roots = []
+        self.children = {}
+        self.alerts = {}
+        self.positions = {}
         self.zh = self.dark = self.demo = False
         self.updated = self.now = 0
 
     def set_snapshot(self, snapshot, zh, dark, now):
         self.beginResetModel()
-        self.jobs = snapshot["jobs"] if snapshot else []
+        self.roots, self.children = partition_jobs(snapshot["jobs"] if snapshot else [])
+        self.alerts = {key: [STATE_ORDER[state_of(job)] for job in jobs if attention(job)]
+                       for key, jobs in self.children.items()}
+        self.positions = {}
+        for row, job in enumerate(self.roots):
+            key = job_key(job)
+            self.positions[key] = (row, 0)
+            for child_row, child in enumerate(self.children.get(key, ())):
+                self.positions[job_key(child)] = (child_row, row + 1)
         self.updated = snapshot["updated"] if snapshot else now
         self.demo = bool(snapshot and snapshot.get("demo"))
         self.zh, self.dark, self.now = zh, dark, now
         self.endResetModel()
 
     def rowCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(self.jobs)
+        if not parent.isValid():
+            return len(self.roots)
+        if parent.column() != 0 or parent.internalId():
+            return 0
+        return len(self.children.get(job_key(self.roots[parent.row()]), ()))
 
     def columnCount(self, parent=QModelIndex()):
-        return 0 if parent.isValid() else len(COLUMNS)
+        return len(COLUMNS)
+
+    def index(self, row, column, parent=QModelIndex()):
+        if not self.hasIndex(row, column, parent):
+            return QModelIndex()
+        return self.createIndex(row, column, parent.row() + 1 if parent.isValid() else 0)
+
+    def parent(self, index):
+        row = index.internalId()
+        return self.createIndex(row - 1, 0, 0) if row else QModelIndex()
+
+    def index_for(self, key):
+        position = self.positions.get(key)
+        return self.createIndex(position[0], 0, position[1]) if position else QModelIndex()
+
+    def job_at(self, index):
+        if not index.isValid():
+            return None
+        parent_row = index.internalId()
+        jobs = self.children[job_key(self.roots[parent_row - 1])] if parent_row else self.roots
+        return jobs[index.row()]
 
     def headerData(self, section, orientation, role=Qt.ItemDataRole.DisplayRole):
         if orientation == Qt.Orientation.Horizontal and role == Qt.ItemDataRole.DisplayRole:
@@ -320,24 +473,45 @@ class JobsModel(QAbstractTableModel):
     def data(self, index, role=Qt.ItemDataRole.DisplayRole):
         if not index.isValid():
             return None
-        job, col = self.jobs[index.row()], index.column()
+        job, col = self.job_at(index), index.column()
         state = state_of(job)
         if role == Qt.ItemDataRole.ToolTipRole:
-            return tooltip(self.data(index, Qt.ItemDataRole.DisplayRole))
+            details = [self.data(index, Qt.ItemDataRole.DisplayRole)]
+            if col == 0 and is_group(job):
+                details.extend(group_lines(job, self.children[job_key(job)], self.zh, self.updated, self.now, 2))
+            return tooltip("\n".join(details))
+        if role == Qt.ItemDataRole.FontRole and is_group(job):
+            font = QFont()
+            font.setBold(True)
+            return font
         if role == Qt.ItemDataRole.ForegroundRole and col == 0:
             return QColor(STATES[state][3 if self.dark else 2])
         if role in (Qt.ItemDataRole.DisplayRole, self.sort_role):
             sorting = role == self.sort_role
             if col == 0:
-                return STATE_ORDER[state] if sorting else state_label(state, self.zh)
+                alerts = self.alerts.get(job_key(job), ())
+                if sorting:
+                    return min(STATE_ORDER[state], *alerts) if alerts else STATE_ORDER[state]
+                return state_label(state, self.zh) + (f" · ⚠ {len(alerts)}" if alerts else "")
             if col in (1, 2, 3, 4):
                 value = display(job, ("project", "purpose", "host", "id")[col - 1], self.zh, self.demo)
+                if col == 2:
+                    if is_group(job):
+                        value = group_batch(job)
+                    elif job.get("role") == "controller":
+                        value = tr(self.zh, "控制器", "Controller") + " · " + value
                 if sorting:
                     return natural_key(value) if col == 4 else value.casefold()
                 return value
             if col == 5:
                 progress = fraction(job)
-                return progress if sorting else MISSING if progress is None else f"{progress:.0%}"
+                if sorting:
+                    return progress
+                if progress is None:
+                    return MISSING
+                if is_group(job):
+                    return f"{progress:.1%}"
+                return f"WRF {progress:.0%}" if job.get("progressBasis") == "wrf" else f"{progress:.0%}"
             eta = remaining(job, self.updated, self.now)
             return eta if sorting else duration(eta, self.zh)
         return None
@@ -348,6 +522,8 @@ class JobsProxy(QSortFilterProxyModel):
         super().__init__(parent)
         self.query = ""
         self.setSortRole(JobsModel.sort_role)
+        self.setRecursiveFilteringEnabled(True)
+        self.setAutoAcceptChildRows(True)
 
     def set_query(self, query):
         self.query = query.strip().casefold()
@@ -355,10 +531,13 @@ class JobsProxy(QSortFilterProxyModel):
 
     def filterAcceptsRow(self, row, parent):
         model = self.sourceModel()
-        job = model.jobs[row]
+        job = model.job_at(model.index(row, 0, parent))
         return not self.query or any(self.query in value.casefold() for value in (
-            *[str(model.data(model.index(row, col))) for col in range(len(COLUMNS))],
+            *[str(model.data(model.index(row, col, parent))) for col in range(len(COLUMNS))],
             job["name"], str(job.get("retryOf", "")), str(job.get("resolvedBy", "")),
+            str(job.get("group", "")), str(job.get("note", "")), unit_label(job, model.zh),
+            display(job, "purpose", model.zh, model.demo),
+            tr(model.zh, "作业组", "Job group") if is_group(job) else "",
         ))
 
     def lessThan(self, left, right):
@@ -370,6 +549,11 @@ class JobsProxy(QSortFilterProxyModel):
                 return False
             return (right_value is None) == (self.sortOrder() == Qt.SortOrder.AscendingOrder)
         return left_value < right_value
+
+
+class JobsTree(QTreeView):
+    def selectRow(self, row):
+        self.setCurrentIndex(self.model().index(row, 0))
 
 
 class Details(QWidget):
@@ -427,22 +611,26 @@ class Details(QWidget):
         self.model = JobsModel(self)
         self.proxy = JobsProxy(self)
         self.proxy.setSourceModel(self.model)
-        self.table = QTableView()
+        self.group_expansion = {}
+        self.search_expansion = {}
+        self.table = JobsTree()
         self.table.setModel(self.proxy)
         self.table.setSelectionBehavior(QAbstractItemView.SelectionBehavior.SelectRows)
         self.table.setSelectionMode(QAbstractItemView.SelectionMode.SingleSelection)
         self.table.setEditTriggers(QAbstractItemView.EditTrigger.NoEditTriggers)
         self.table.setAlternatingRowColors(True)
-        self.table.setShowGrid(False)
-        self.table.verticalHeader().hide()
-        self.table.verticalHeader().setDefaultSectionSize(29)
-        self.table.horizontalHeader().setMinimumSectionSize(66)
+        self.table.setUniformRowHeights(True)
+        self.table.setIndentation(16)
+        self.table.header().setStretchLastSection(False)
+        self.table.header().setMinimumSectionSize(66)
         for column in range(len(COLUMNS)):
             mode = QHeaderView.ResizeMode.Stretch if column in (1, 2) else QHeaderView.ResizeMode.ResizeToContents
-            self.table.horizontalHeader().setSectionResizeMode(column, mode)
+            self.table.header().setSectionResizeMode(column, mode)
         self.table.setSortingEnabled(True)
         self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.table.selectionModel().currentRowChanged.connect(self.show_job)
+        self.table.expanded.connect(lambda index: self.remember_expansion(index, True))
+        self.table.collapsed.connect(lambda index: self.remember_expansion(index, False))
         self.search.textChanged.connect(self.filter_jobs)
         outer.addWidget(self.table, 1)
         self.inspector = panel()
@@ -463,15 +651,40 @@ class Details(QWidget):
         outer.addWidget(self.inspector)
 
     def job_at(self, index):
-        if index.isValid():
-            return self.model.jobs[self.proxy.mapToSource(index).row()]
-        return None
+        return self.model.job_at(self.proxy.mapToSource(index))
 
-    def filter_jobs(self, text):
-        self.proxy.set_query(text)
-        if not self.table.currentIndex().isValid() and self.proxy.rowCount():
+    def remember_expansion(self, index, expanded):
+        job = self.job_at(index)
+        if job is not None and is_group(job):
+            expansion = self.search_expansion if self.proxy.query else self.group_expansion
+            expansion[job_key(job)] = expanded
+
+    def restore_expansion(self):
+        searching = bool(self.proxy.query)
+        expansion = self.search_expansion if searching else self.group_expansion
+        with QSignalBlocker(self.table):
+            for key, children in self.model.children.items():
+                if children:
+                    index = self.proxy.mapFromSource(self.model.index_for(key))
+                    if index.isValid():
+                        self.table.setExpanded(index, expansion.get(key, searching))
+
+    def restore_selection(self, key):
+        index = self.proxy.mapFromSource(self.model.index_for(key))
+        if index.parent().isValid() and not self.table.isExpanded(index.parent()):
+            index = index.parent()
+        if index.isValid():
+            self.table.setCurrentIndex(index)
+        elif self.proxy.rowCount():
             self.table.selectRow(0)
         self.show_job(self.table.currentIndex())
+
+    def filter_jobs(self, text):
+        selected = self.job_at(self.table.currentIndex())
+        self.search_expansion.clear()
+        self.proxy.set_query(text)
+        self.restore_expansion()
+        self.restore_selection(job_key(selected) if selected else None)
 
     def render(self, snapshot, zh, dark, busy, error, floating, now):
         selected = self.job_at(self.table.currentIndex())
@@ -507,11 +720,8 @@ class Details(QWidget):
         self.banner.setToolTip(tooltip("\n".join(error_text(item, zh) for item in errors)))
         self.banner.setVisible(bool(messages))
         self.model.set_snapshot(snapshot, zh, dark, now)
-        if self.proxy.rowCount():
-            row = next((row for row, job in enumerate(jobs) if job_key(job) == selected_key), None)
-            mapped = self.proxy.mapFromSource(self.model.index(row, 0)) if row is not None else QModelIndex()
-            self.table.selectRow(mapped.row() if mapped.isValid() else 0)
-        self.show_job(self.table.currentIndex())
+        self.restore_expansion()
+        self.restore_selection(selected_key)
 
     def show_job(self, index):
         job = self.job_at(index)
@@ -522,17 +732,24 @@ class Details(QWidget):
             for widget in (self.identity, self.job_metrics, self.job_progress, self.job_notes):
                 widget.hide()
             return
-        self.inspector_title.setText(" · ".join(display(job, field, zh, demo) for field in ("project", "purpose")))
+        self.inspector_title.setText(job_title(job, zh, demo))
         self.identity.setText(f"{job['host']}  /  {job['id']}  /  {job['name']}")
         progress = fraction(job)
         eta = remaining(job, self.model.updated, self.model.now)
-        parts = [state_label(state_of(job), zh), tr(zh, "进度", "Progress") + " " +
+        basis = "WRF" if job.get("progressBasis") == "wrf" else tr(zh, "进度", "Progress")
+        parts = [state_label(state_of(job), zh), basis + " " +
                  (MISSING if progress is None else f"{progress:.0%}"),
                  tr(zh, "预计剩余", "ETA") + " " + duration(eta, zh)]
         done, total = number(job.get("done")), number(job.get("total"))
         if done is not None and total is not None and 0 <= done <= total and total > 0:
             parts[1] += f" ({done:g}/{total:g})"
-        self.job_metrics.setText("   ·   ".join(parts))
+        if is_group(job):
+            lines = group_lines(job, self.model.children.get(job_key(job), ()), zh, self.model.updated, self.model.now, 2)
+            self.job_metrics.setText("\n".join([parts[0], *lines]))
+        elif job.get("role") == "controller":
+            self.job_metrics.setText(" · ".join((tr(zh, "控制器", "Controller"), parts[0])))
+        else:
+            self.job_metrics.setText("   ·   ".join(filter(None, [unit_label(job, zh), *parts])))
         notes = [notes_for(job, zh, eta is not None)]
         if job.get("resolvedBy"):
             if job.get("state") == "resolved" and job["id"].startswith("bg-") and str(job["resolvedBy"]).startswith("bg-"):
@@ -587,11 +804,11 @@ class FloatWindow(QWidget):
         self.setWindowTitle(APP_NAME)
         self.setAttribute(Qt.WidgetAttribute.WA_TranslucentBackground)
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
-        self.setFixedWidth(335)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
         frame = QFrame()
         frame.setObjectName("floatPanel")
+        frame.setFixedWidth(335)
         outer.addWidget(frame)
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(13, 10, 13, 10)
@@ -625,11 +842,15 @@ class FloatWindow(QWidget):
             card_layout = QVBoxLayout(card)
             card_layout.setSpacing(4)
             name, status, bar = label(), label(quiet=True), progress_bar()
+            group_info = label(quiet=True)
+            group_info.setWordWrap(True)
+            group_info.setSizePolicy(QSizePolicy.Policy.Ignored, QSizePolicy.Policy.Preferred)
             card_layout.addWidget(name)
             card_layout.addWidget(status)
+            card_layout.addWidget(group_info)
             card_layout.addWidget(bar)
             layout.addWidget(card)
-            self.rows.append((card, name, status, bar))
+            self.rows.append((card, name, status, bar, group_info))
         self.footer = label(quiet=True)
         layout.addWidget(self.footer)
         self.layout().setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
@@ -652,23 +873,38 @@ class FloatWindow(QWidget):
             summary = tr(zh, f"{len(jobs)} 条记录 · {alerts} 项需关注", f"{len(jobs)} records · {alerts} need attention")
         self.summary.setText(summary)
         updated = snapshot["updated"] if snapshot else now
-        candidates = [job for job in jobs if state_of(job) not in {"resolved", "completed"}]
-        candidates.sort(key=lambda job: (STATE_ORDER[state_of(job)],
-                                         remaining(job, updated, now) or math.inf))
-        for row, (card, name, status, bar) in enumerate(self.rows):
+        roots, children = partition_jobs(jobs)
+        candidates = []
+        for job in roots:
+            members = children.get(job_key(job), ())
+            flagged = [STATE_ORDER[state_of(child)] for child in members if attention(child)]
+            state = state_of(job)
+            if state not in {"resolved", "completed"} or flagged:
+                priority = (min([STATE_ORDER[state], *flagged]), -len(flagged),
+                            remaining(job, updated, now) or math.inf)
+                candidates.append((priority, job, members))
+        candidates.sort(key=lambda row: row[0])
+        for row, (card, name, status, bar, group_info) in enumerate(self.rows):
             card.setVisible(row < len(candidates))
             if row >= len(candidates):
                 continue
-            job = candidates[row]
-            title = " · ".join(display(job, field, zh, demo) for field in ("project", "purpose"))
+            _, job, members = candidates[row]
+            title = job_title(job, zh, demo)
             name.setToolTip(tooltip(title))
             name.setText(name.fontMetrics().elidedText(title, Qt.TextElideMode.ElideRight, 278))
             eta, progress = remaining(job, updated, now), fraction(job)
             parts = [job["host"], state_label(state_of(job), zh)]
-            if eta is not None:
-                parts.append(duration(eta, zh))
-            if progress is not None:
-                parts.append(f"{progress:.0%}")
+            if is_group(job):
+                text = "\n".join(group_lines(job, members, zh, updated, now, 1))
+                group_info.setText(text)
+                group_info.setToolTip(tooltip(text))
+                group_info.setVisible(bool(text))
+            else:
+                group_info.hide()
+                if eta is not None:
+                    parts.append(duration(eta, zh))
+                if progress is not None:
+                    parts.append(f"{progress:.0%}")
             text = " · ".join(parts)
             status.setToolTip(tooltip(text))
             status.setText(status.fontMetrics().elidedText(text, Qt.TextElideMode.ElideRight, 278))

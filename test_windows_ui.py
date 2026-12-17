@@ -14,6 +14,7 @@ os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 try:
     from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QTimer, Qt
     from PySide6.QtGui import QMouseEvent
+    from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
 except (ImportError, OSError) as exc:
     raise unittest.SkipTest("PySide6 Essentials is not installed") from exc
@@ -21,6 +22,20 @@ except (ImportError, OSError) as exc:
 from demo import demo_snapshot
 from win_views import current_snapshot, remaining, stale_snapshot, state_of
 from windows_app import Monitor, Preferences, Transitions, autostart_command, smoke_test
+
+
+def grouped_snapshot(now):
+    row = {"host": "Orion", "project": "Wind study", "name": "batch", "state": "running"}
+    parent = dict(row, id="@group:study", name="Sensitivity batch", role="group", purpose="作业组", progress=16 / 36,
+                  done=16, total=36, accepted=15, generation=2, generations=3, generationSize=12, generationDone=4)
+    worker = dict(row, parentId=parent["id"], role="worker")
+    jobs = [dict(worker, id="102", name="unlisted worker", unitIndex=3, progressBasis="wrf", progress=.37, eta=720),
+            dict(worker, id="103", unitIndex=4, progress=.98, eta=240),
+            dict(worker, id="104", state="queued", unitIndex=5), dict(worker, id="105", state="failed", unitIndex=1),
+            dict(worker, id="106", state="stalled", unitIndex=2),
+            dict(row, id="101", role="controller", parentId=parent["id"], progress=.9, eta=180),
+            dict(worker, host="Other", id="102", state="queued"), parent]
+    return {"updated": now, "jobs": jobs, "errors": []}
 
 
 class WindowsUI(unittest.TestCase):
@@ -106,6 +121,114 @@ class WindowsUI(unittest.TestCase):
                                                       buttons, Qt.KeyboardModifier.NoModifier))
         self.assertEqual(floating.pos(), QPoint(75, 64))
         self.assertEqual(monitor.preferences.position, floating.pos())
+
+    def test_group_keyboard_expansion_refresh_and_hidden_worker_search(self):
+        monitor = self.monitor()
+        now = time.time()
+        snapshot = grouped_snapshot(now)
+        details = monitor.details
+        details.show()
+
+        def render():
+            details.render(snapshot, False, False, False, "", False, now)
+
+        def index(host, identifier):
+            return details.proxy.mapFromSource(details.model.index_for((host, identifier)))
+
+        render()
+        parent = index("Orion", "@group:study")
+        self.assertEqual(details.proxy.rowCount(), 2)
+        self.assertEqual(details.proxy.rowCount(parent), 6)
+        self.assertFalse(details.table.isExpanded(parent))
+        self.assertFalse(index("Other", "102").parent().isValid())
+        self.assertIn("⚠ 2", parent.data())
+        self.assertEqual(parent.siblingAtColumn(2).data(), "Sensitivity batch")
+        details.table.setCurrentIndex(parent)
+        QTest.keyClick(details.table, Qt.Key.Key_Right)
+        self.assertTrue(details.table.isExpanded(parent))
+        details.table.setCurrentIndex(index("Orion", "103"))
+        render()
+        parent = index("Orion", "@group:study")
+        self.assertTrue(details.table.isExpanded(parent))
+        self.assertIn("/  103  /", details.identity.text())
+        details.table.setCurrentIndex(parent)
+        QTest.keyClick(details.table, Qt.Key.Key_Left)
+        self.assertFalse(details.table.isExpanded(parent))
+
+        details.search.setText("unlisted worker")
+        parent = index("Orion", "@group:study")
+        child = index("Orion", "102")
+        self.assertEqual(details.proxy.rowCount(), 1)
+        self.assertEqual(details.proxy.rowCount(parent), 1)
+        self.assertEqual(child.parent(), parent)
+        self.assertTrue(details.table.isExpanded(parent))
+        details.table.setCurrentIndex(child)
+        self.assertIn("Unit #3", details.job_metrics.text())
+        details.search.clear()
+        self.assertFalse(details.table.isExpanded(index("Orion", "@group:study")))
+        self.assertIn("@group:study", details.identity.text())
+        details.search.setText("Job group")
+        self.assertEqual(details.proxy.rowCount(index("Orion", "@group:study")), 6)
+
+    def test_group_summary_counts_progress_and_alerts_fit_float(self):
+        monitor = self.monitor()
+        now = time.time()
+        snapshot = grouped_snapshot(now)
+        floating, details = monitor.floating, monitor.details
+        floating.show()
+        floating.render(snapshot, False, False, "", now + 61)
+        self.app.processEvents()
+        card, title, _, bar, summary = floating.rows[0]
+        self.assertTrue(card.isVisible())
+        self.assertEqual(title.text(), "Sensitivity batch · Wind study")
+        self.assertEqual(bar.value(), 444)
+        for phrase in ("Gen 2/3 · This gen 4/12", "Computed 16/36 (44.4%) · Accepted 15/36",
+                       "2 running · 1 queued · 1 failed", "1 need attention", "Controller Running",
+                       "Unit #3 · WRF 37% · ETA 10 min", "1 more unit running"):
+            self.assertIn(phrase, summary.text())
+        self.assertEqual(floating.width(), 335)
+        self.assertGreaterEqual(summary.height(), summary.heightForWidth(summary.width()))
+
+        details.render(snapshot, True, False, False, "", True, now + 61)
+        self.assertIn("已计算 16/36 (44.4%) · 已验收 15/36", details.job_metrics.text())
+        self.assertIn("单元 #4 · 进度未知", details.job_metrics.text())
+        self.assertNotIn("98%", details.job_metrics.text())
+        controller = details.proxy.mapFromSource(details.model.index_for(("Orion", "101")))
+        self.assertIn("控制器", controller.siblingAtColumn(2).data())
+        self.assertEqual(controller.siblingAtColumn(5).data(), "—")
+        self.assertEqual(controller.siblingAtColumn(6).data(), "—")
+
+        snapshot["jobs"][-1]["state"] = "completed"
+        floating.render(snapshot, False, False, "", now + 61)
+        self.assertEqual(title.text(), "Sensitivity batch · Wind study")
+        self.assertIn("1 failed", summary.text())
+        stale = current_snapshot(snapshot, now + 3600)
+        floating.render(stale, True, False, "", now + 3600)
+        self.assertIn("已计算 16/36", summary.text())
+        self.assertIn("控制器 状态过期", summary.text())
+        self.assertNotIn("单元 #3", summary.text())
+        self.assertNotIn("剩余", summary.text())
+
+    def test_array_titles_include_base_id_and_campaign_notes_translate(self):
+        monitor = self.monitor()
+        details, floating = monitor.details, monitor.floating
+        now = time.time()
+        parent = grouped_snapshot(now)["jobs"][-1]
+        snapshot = {"updated": now, "errors": [], "jobs": [
+            dict(parent, id="@array:88.server", name="forecast", project="forecast", note="结束记录待核实"),
+            dict(parent, id="@array:89.server", name="forecast", project="forecast",
+                 note="部分实时计分记录待核实 · 科研验收另行核实"),
+        ]}
+        floating.render(snapshot, False, False, "", now)
+        self.assertEqual([row[1].text() for row in floating.rows[:2]],
+                         ["#88.server forecast", "#89.server forecast"])
+        details.render(snapshot, False, False, False, "", False, now)
+        details.search.setText("#88.server forecast")
+        self.assertEqual(details.inspector_title.text(), "#88.server forecast")
+        self.assertEqual(details.job_notes.text(), "Completion record needs verification")
+        details.search.setText("#89.server forecast")
+        self.assertEqual(details.job_notes.text(),
+                         "Some live score records need verification · Scientific acceptance tracked separately")
 
     def test_cache_startup_is_silent_and_never_shows_cached_eta(self):
         with tempfile.TemporaryDirectory() as root:
