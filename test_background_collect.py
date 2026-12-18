@@ -81,11 +81,22 @@ class BackgroundConfigTests(unittest.TestCase):
                 self.load(dict(hosts=[host(backgroundTasks=[original, dict(retry, **change)])]))
 
 
+def write_test_receipt(path, data):
+    raw = json.dumps(data).encode("utf-8")
+    if os.name == "nt":
+        # Elevated CI accounts may otherwise assign the Administrators group
+        # as file owner. Keep the real Windows receipt checks in this test.
+        from test_win_background import WindowsBackgroundTests
+        WindowsBackgroundTests.write_owned(path, raw)
+    else:
+        path.write_bytes(raw)
+
+
 class LinkedBackgroundTests(unittest.TestCase):
     def setUp(self):
         self.tmp = tempfile.TemporaryDirectory()
         self.addCleanup(self.tmp.cleanup)
-        self.directory = Path(self.tmp.name)
+        self.directory = Path(self.tmp.name).resolve(strict=True)
         self.started = datetime(2030, 10, 1, tzinfo=timezone.utc).timestamp()
         self.now = self.started + 180
         self.old = self.spec("old", self.started, 321, "a")
@@ -110,12 +121,12 @@ class LinkedBackgroundTests(unittest.TestCase):
     def write(self, spec, stamp, status="running", done=4, **fields):
         receipt = dict(spec["expected"], updated_utc=self.timestamp(stamp), status=status,
                        phase="work", done=done, total=spec["total"])
-        Path(spec["file"]).write_text(json.dumps(dict(receipt, **fields)), encoding="utf-8")
+        write_test_receipt(Path(spec["file"]), dict(receipt, **fields))
 
     @staticmethod
     def exit(spec, stamp, code):
         path = Path(spec["exitFile"])
-        path.write_text(json.dumps(dict(spec["expected"], exit_code=code)), encoding="utf-8")
+        write_test_receipt(path, dict(spec["expected"], exit_code=code))
         os.utime(path, (stamp, stamp))
 
     def snapshot(self, *tasks, live=True, remote=False):
