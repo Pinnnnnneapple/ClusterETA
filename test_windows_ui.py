@@ -13,7 +13,7 @@ from unittest.mock import Mock, patch
 os.environ.setdefault("QT_QPA_PLATFORM", "offscreen")
 
 try:
-    from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QTimer, Qt
+    from PySide6.QtCore import QEvent, QEventLoop, QPoint, QPointF, QRect, QSize, QTimer, Qt
     from PySide6.QtGui import QMouseEvent
     from PySide6.QtTest import QTest
     from PySide6.QtWidgets import QApplication
@@ -131,6 +131,146 @@ class WindowsUI(unittest.TestCase):
                                                       buttons, Qt.KeyboardModifier.NoModifier))
         self.assertEqual(floating.pos(), QPoint(75, 64))
         self.assertEqual(monitor.preferences.position, floating.pos())
+
+    def test_window_fit_clamps_saved_positions_and_work_area_changes(self):
+        monitor = self.monitor(demo=True)
+        screen = self.app.primaryScreen()
+        monitor.preferences.move(QPoint(100_000, -100_000))
+        self.assertTrue(monitor.start())
+        self.app.processEvents()
+        self.assertTrue(screen.availableGeometry().contains(monitor.floating.frameGeometry()))
+
+        work_area = QRect(15, 15, 600, 420)
+        with patch.object(monitor, "work_area", return_value=(work_area, True)):
+            monitor.details.move(QPoint(750, 300))
+            monitor.floating.move(QPoint(750, 300))
+            monitor.schedule_window_fit()
+            self.app.processEvents()
+            self.assertTrue(work_area.contains(monitor.floating.frameGeometry()))
+            self.assertTrue(work_area.contains(monitor.details.frameGeometry()))
+        self.assertEqual(monitor.bounded_position(QPoint(-5, 600), QSize(335, 200), QRect(-600, 15, 600, 420)),
+                         QPoint(-335, 235))
+        narrow = QRect(15, 15, 250, 500)
+        with patch.object(monitor, "work_area", return_value=(narrow, True)):
+            monitor.fit_windows()
+            self.assertEqual(monitor.floating.width(), narrow.width())
+            self.assertTrue(narrow.contains(monitor.floating.frameGeometry()))
+            self.assertLessEqual(monitor.floating.rows[0][1].fontMetrics().horizontalAdvance(
+                monitor.floating.rows[0][1].text()), narrow.width() - 57)
+        monitor.fit_windows()
+        self.assertEqual(monitor.floating.width(), 335)
+
+    def test_failed_child_right_click_and_restore_across_snapshots(self):
+        with tempfile.TemporaryDirectory() as root:
+            directory = Path(root)
+            monitor = self.monitor(directory)
+            monitor.preferences.set("language", "en")
+            now = time.time()
+            snapshot = grouped_snapshot(now)
+            failed = snapshot["jobs"][3]
+            failed.update(submitted=now - 900, finished=now - 60, start_hint=str(now - 600))
+            monitor.snapshot = snapshot
+            monitor.open_details()
+            monitor.render()
+            self.app.processEvents()
+            details = monitor.details
+
+            def index(identifier):
+                return details.proxy.mapFromSource(details.model.index_for(("Orion", identifier)))
+
+            def open_actions(identifier):
+                details.table.expand(index("@group:study"))
+                position = details.table.visualRect(index(identifier).siblingAtColumn(2)).center()
+                details.table.customContextMenuRequested.emit(position)
+                return details.job_menu.actions()
+
+            self.assertEqual(details.metrics[2][1].text(), "2")
+            actions = open_actions("105")
+            self.assertEqual([action.text() for action in actions], ["Mark as handled", "Remove from list"])
+            actions[0].trigger()
+            details.job_menu.hide()
+            self.assertEqual(index("105").data(), "Handled")
+            self.assertEqual(index("105").data(Qt.ItemDataRole.ForegroundRole).name(), "#526478")
+            self.assertEqual(details.metrics[2][1].text(), "1")
+            self.assertIn("⚠ 1", index("@group:study").data())
+            self.assertIn("1 need attention", monitor.floating.summary.text())
+            self.assertEqual(failed["state"], "failed")
+            self.assertNotIn("locallyHandled", failed)
+            monitor.snapshot = None
+            monitor.render()
+            self.assertTrue(details.history_button.isVisible())
+            monitor.snapshot = snapshot
+            monitor.preferences.set("language", "zh")
+            monitor.render()
+            actions = open_actions("105")
+            self.assertEqual([action.text() for action in actions], ["撤销标记", "从列表移除"])
+            actions[1].trigger()
+            details.job_menu.hide()
+            self.assertFalse(index("105").isValid())
+
+            restarted = self.monitor(directory)
+            restarted.snapshot = stale_snapshot(snapshot)
+            restarted.render()
+            self.assertFalse(restarted.details.model.index_for(("Orion", "105")).isValid())
+            restarted.details.populate_history()
+            restore, = restarted.details.history_menu.actions()
+            self.assertIn("已移除", restore.text())
+            restore.trigger()
+            self.assertTrue(restarted.details.model.index_for(("Orion", "105")).isValid())
+            self.assertEqual(Preferences(directory).failure_history, {})
+
+    def test_failed_disposition_matches_exact_attempt_and_keeps_recovery(self):
+        monitor = self.monitor()
+        now = time.time()
+        failed = {"host": "Orion", "id": "41_1", "name": "sample", "state": "failed", "submitted": now - 60,
+                  "start_hint": "1", "finished": now - 20, "attempt": "attempt-1"}
+        monitor.snapshot = {"updated": now, "jobs": [failed], "errors": []}
+        key = monitor.with_failure_history(monitor.snapshot)["jobs"][0]["_failureKey"]
+        monitor.change_failure(key, "removed")
+        peers = [dict(failed, id="41_2"), dict(failed, host="Aurora"), dict(failed, name="new-name"),
+                 dict(failed, submitted=now - 50), dict(failed, attempt="attempt-2"),
+                 dict(failed, start_hint="2"), dict(failed, finished=now - 10),
+                 dict(failed, resolvedBy="42"), dict(failed, state="running")]
+        for row in peers:
+            with self.subTest(row=row):
+                snapshot = dict(monitor.snapshot, jobs=[row])
+                self.assertEqual(len(monitor.with_failure_history(snapshot)["jobs"]), 1)
+                self.assertNotIn("locallyHandled", monitor.with_failure_history(snapshot, for_alerts=True)["jobs"][0])
+        alerted = monitor.with_failure_history(monitor.snapshot, for_alerts=True)["jobs"][0]
+        self.assertEqual(alerted["state"], "failed")
+        self.assertIs(alerted["locallyHandled"], True)
+        self.assertIsNot(alerted, failed)
+        stale = dict(monitor.snapshot, jobs=[dict(failed, state="stale", _staleFailure=True)])
+        self.assertEqual(monitor.with_failure_history(stale)["jobs"], [])
+        stale_running = stale_snapshot(dict(monitor.snapshot, jobs=[dict(failed, state="running")]))
+        self.assertEqual(monitor.with_failure_history(stale_running)["jobs"], stale_running["jobs"])
+        ambiguous = dict(monitor.snapshot, jobs=[failed, dict(failed)])
+        self.assertEqual(len(monitor.with_failure_history(ambiguous)["jobs"]), 2)
+
+    def test_failed_summary_uses_attempt_generation_and_verified_stamp(self):
+        monitor = self.monitor()
+        now = time.time()
+        snapshot = grouped_snapshot(now)
+        summary = snapshot["jobs"][-1]
+        summary.update(id="@study", state="failed", attempt="run-1", stamp=now - 20)
+        child = snapshot["jobs"][0]
+        child["parentId"] = summary["id"]
+        monitor.snapshot = snapshot
+        key = monitor.with_failure_history(snapshot)["jobs"][-1]["_failureKey"]
+        monitor.change_failure(key, "removed")
+        visible = monitor.with_failure_history(snapshot)["jobs"]
+        self.assertIn(child, visible)
+        self.assertNotIn(summary, visible)
+        for changes in ({"attempt": "run-2"}, {"stamp": now - 10}, {"generation": 3}):
+            with self.subTest(changes=changes):
+                changed = dict(summary, **changes)
+                rows = monitor.with_failure_history(dict(snapshot, jobs=[changed]))["jobs"]
+                self.assertNotEqual(rows[0]["_failureKey"], key)
+        for changes in ({"id": "@array:105"}, {"id": "@group:study"}, {"stamp": None}, {"attempt": ""}):
+            with self.subTest(changes=changes):
+                changed = dict(summary, **changes)
+                rows = monitor.with_failure_history(dict(snapshot, jobs=[changed]))["jobs"]
+                self.assertNotIn("_failureKey", rows[0])
 
     def test_group_keyboard_expansion_refresh_and_hidden_worker_search(self):
         monitor = self.monitor()

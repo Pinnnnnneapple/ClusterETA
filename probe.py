@@ -173,17 +173,23 @@ def _job(jid, name, state, submit="", start="", run="", elapsed=None, resources=
          limit=None, finish="", submitted=None):
     job = {"id": jid, "name": name, "state": state}
     start_epoch, precision = _clock(start)
-    submit_epoch, _ = _clock(submit if submitted is None else submitted)
+    submit_epoch, submit_precision = _clock(submit if submitted is None else submitted)
     if submit_epoch is not None:
         job["submitted"] = submit_epoch
+        if submit_precision > 1:
+            job["_submit_upper"] = submit_epoch + submit_precision - 1
     if finish and state in {"completed", "failed"}:
         finish_epoch, finish_precision = _clock(finish)
         if finish_epoch is not None:
             finish_upper = finish_epoch + finish_precision - 1
             if all(t is None or t <= finish_upper for t in (submit_epoch, start_epoch)):
                 job["finished"] = finish_upper
+                if finish_precision > 1:
+                    job["_finish_lower"] = finish_epoch
     if start_epoch is not None and state != "queued":
         job["start_hint"] = str(start_epoch)
+        if precision > 1 and state in {"completed", "failed"}:
+            job["_start_upper"] = start_epoch + precision - 1
         # A minute-resolution timestamp only proves freshness after that minute.
         job["_fresh_after"] = start_epoch + (60 if precision == 60 else 0)
     if state == "queued":

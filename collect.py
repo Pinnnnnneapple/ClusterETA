@@ -16,7 +16,7 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from identity import identify, label as label_job, link_groups
+from identity import identify, invalidate_explicit_retry_cache, label as label_job, link_groups
 from predict import (
     MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, RUN_RETENTION_SECONDS, clear_eta, enrich, no_eta,
     reset_wrf_samples, set_eta,
@@ -523,7 +523,9 @@ def snapshot(config, db, fetch=remote):
                             raise ValueError(field)
                     if row["name"] in h.get("workloads", {}):
                         row["workload"] = h["workloads"][row["name"]]
-                identify(rows, h, cache, now)
+                retry_cache = {field: cache[field] for field in ("resolutions", "explicitResolutions")
+                               if field in cache}
+                identify(rows, h, retry_cache, now)
                 link_groups(rows, h)
                 forecast_rows = [r for r in rows if r.get("role") not in {"group", "controller"}]
                 notes = [r.get("note") for r in rows]
@@ -570,7 +572,7 @@ def snapshot(config, db, fetch=remote):
                         low, high = r["eta_spread"]
                         interval = "范围 %d–%d 分钟" % (low // 60, (high + 59) // 60)
                         r["note"] = r["note"] + " · " + interval if r.get("note") else interval
-                cache.update(rows=rows, stamp=now, history=history)
+                cache.update(retry_cache, rows=rows, stamp=now, history=history)
                 jobs.extend(rows)
             except Exception as exc:
                 reason = ("连接超时" if isinstance(exc, subprocess.TimeoutExpired) else
@@ -578,9 +580,12 @@ def snapshot(config, db, fetch=remote):
                           "找不到 SSH 客户端" if str(exc) == "SSH client missing" else "采集失败")
                 errors.append(label + " · " + reason)
                 reset_wrf_samples(cache.get("history", {}))
+                invalidate_explicit_retry_cache(h, cache, time.time())
                 for row in cache.get("rows", []):
                     old = time.strftime("%m-%d %H:%M", time.localtime(cache["stamp"]))
                     stale = dict(row, state="stale", note="上次更新 " + old)
+                    if row.get("state") == "failed":
+                        stale["_staleFailure"] = True
                     no_eta(stale)
                     stale["eta"] = None
                     jobs.append(stale)

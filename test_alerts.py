@@ -30,6 +30,43 @@ class TransitionTests(unittest.TestCase):
         clock.start()
         self.addCleanup(clock.stop)
 
+    def test_restore_after_transient_running_does_not_replay_rounded_failure(self):
+        failed = job(state="failed", locallyHandled=True, finished=NOW + 59, start_hint="1")
+        before = observe([failed])
+        interim = observe([job(start_hint="1")], before["previous"], updated=NOW + 1)
+        after = observe([dict(failed, locallyHandled=False)], interim["previous"], updated=NOW + 2)
+        self.assertEqual(after["notices"], [])
+
+    def test_same_submission_requeued_and_failed_again(self):
+        first = job(state="failed", locallyHandled=True, finished=NOW - 10, start_hint="1")
+        baseline = observe([first])
+        for running in (True, False):
+            prev = baseline["previous"]
+            if running:
+                prev = observe([job(start_hint="1")], prev, updated=NOW + 1)["previous"]
+            again = job(state="failed", finished=NOW + 2, start_hint="1" if running else "2")
+            after = observe([again], prev, updated=NOW + 3)
+            self.assertEqual(len(after["notices"]), 1)
+            self.assertFalse(observe([again], after["previous"], updated=NOW + 4)["notices"])
+        self.assertFalse(observe([dict(first, locallyHandled=False)], baseline["previous"],
+                                 updated=NOW + 5)["notices"])
+
+    def test_local_disposition_preserves_transition_and_sibling(self):
+        first = observe([job(), job("42")])
+        hidden = job(state="failed", locallyHandled=True)
+        second = observe([hidden, job("42", state="failed")], first["previous"], updated=NOW + 1)
+        self.assertEqual(len(second["notices"]), 1)
+        restored = observe([job(state="failed")], second["previous"], updated=NOW + 2)
+        self.assertEqual(restored["notices"], [])
+
+    def test_confirmed_retry_after_gap_is_not_scientific_acceptance(self):
+        first = observe([job(state="failed")])
+        gap = observe([], first["previous"], updated=NOW + 1)
+        retry = job(state="failed", resolvedBy="42")
+        after = observe([retry], gap["previous"], updated=NOW + 2)
+        self.assertEqual(after["notices"][0]["body"], "Retry completed")
+        self.assertEqual(observe([retry], after["previous"], updated=NOW + 3)["notices"], [])
+
     def test_baseline_replay_demo_stale_and_reuse(self):
         baseline = observe([job(state="failed"), job("42")])
         self.assertEqual(baseline["notices"], [])

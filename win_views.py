@@ -10,7 +10,7 @@ from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QSignalBlock
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
     QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
-    QLineEdit, QProgressBar, QPushButton, QSizePolicy, QTreeView, QVBoxLayout, QWidget,
+    QLineEdit, QMenu, QProgressBar, QPushButton, QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
 
 from predict import FRESH_SECONDS
@@ -28,6 +28,7 @@ STATES = {
     "unknown": ("未知", "Unknown", "#526478", "#a0b3c7"),
     "completed": ("已完成", "Completed", "#257141", "#8bdd9f"),
     "resolved": ("已解决", "Resolved", "#526478", "#a0b3c7"),
+    "handled": ("已处理", "Handled", "#526478", "#a0b3c7"),
 }
 STATE_ORDER = {state: order for order, state in enumerate(STATES)}
 DIAGNOSTICS = {
@@ -117,6 +118,8 @@ def state_of(job):
     state = job["state"]
     if isinstance(job.get("resolvedBy"), str) and job["resolvedBy"] and state in ("failed", "stale"):
         return "resolved"
+    if job.get("locallyHandled") is True and state in ("failed", "stale"):
+        return "handled"
     return state if state in STATES else "unknown"
 
 
@@ -167,6 +170,8 @@ def stale_snapshot(snapshot):
     jobs = []
     for job in snapshot["jobs"]:
         row = dict(job, state="stale", eta=None, eta_spread=None, etaSource=None, etaReason="stale")
+        if job["state"] == "failed" and not job.get("resolvedBy"):
+            row["_staleFailure"] = True
         if job["id"].startswith("bg-") and str(job.get("resolvedBy") or "").startswith("bg-"):
             row.pop("resolvedBy", None)
             if isinstance(row.get("note"), str):
@@ -216,7 +221,7 @@ def estimate_details(job, eta, age, zh):
         return " · ".join(parts)
 
     state = state_of(job)
-    if state in {"completed", "failed", "resolved"}:
+    if state in {"completed", "failed", "resolved", "handled"}:
         return ""
     reason = job.get("etaReason")
     if job["state"] == "stale" or not 0 <= age <= FRESH_SECONDS:
@@ -457,12 +462,13 @@ def tooltip(text):
     return "<qt>" + escape(text).replace("\n", "<br>") + "</qt>" if text else ""
 
 
-def set_float_text(widget, text):
+def set_float_text(widget, text, limit):
+    widget.setProperty("fullText", text)
     widget.setToolTip(tooltip(text))
     metrics = widget.fontMetrics()
-    width = 278
+    width = max(0, limit)
     trimmed = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
-    while metrics.horizontalAdvance(trimmed) > 278 and width > 0:
+    while metrics.horizontalAdvance(trimmed) > limit and width > 0:
         width -= 1
         trimmed = metrics.elidedText(text, Qt.TextElideMode.ElideRight, width)
     widget.setText(trimmed)
@@ -575,7 +581,7 @@ class JobsModel(QAbstractItemModel):
             font = QFont()
             font.setBold(True)
             return font
-        if role == Qt.ItemDataRole.ForegroundRole and col == 0:
+        if role == Qt.ItemDataRole.ForegroundRole and (col == 0 or state == "handled"):
             return QColor(STATES[state][3 if self.dark else 2])
         if role in (Qt.ItemDataRole.DisplayRole, self.sort_role):
             sorting = role == self.sort_role
@@ -652,6 +658,7 @@ class Details(QWidget):
     setup_requested = Signal()
     preferences_requested = Signal()
     float_requested = Signal()
+    disposition_requested = Signal(str, str)
 
     def __init__(self):
         super().__init__()
@@ -695,8 +702,15 @@ class Details(QWidget):
         controls = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
+        self.history_button = QPushButton()
+        self.history_menu = QMenu(self.history_button)
+        self.history_button.setMenu(self.history_menu)
+        self.history_button.hide()
+        self.history_entries = {}
+        self.history_menu.aboutToShow.connect(self.populate_history)
         self.updated_text = label(quiet=True)
         controls.addWidget(self.search, 1)
+        controls.addWidget(self.history_button)
         controls.addWidget(self.updated_text)
         outer.addLayout(controls)
         self.model = JobsModel(self)
@@ -718,6 +732,9 @@ class Details(QWidget):
             mode = QHeaderView.ResizeMode.Stretch if column in (1, 2) else QHeaderView.ResizeMode.ResizeToContents
             self.table.header().setSectionResizeMode(column, mode)
         self.table.setSortingEnabled(True)
+        self.table.setContextMenuPolicy(Qt.ContextMenuPolicy.CustomContextMenu)
+        self.table.customContextMenuRequested.connect(self.open_job_menu)
+        self.job_menu = QMenu(self.table)
         self.table.sortByColumn(0, Qt.SortOrder.AscendingOrder)
         self.table.selectionModel().currentRowChanged.connect(self.show_job)
         self.table.expanded.connect(lambda index: self.remember_expansion(index, True))
@@ -743,6 +760,41 @@ class Details(QWidget):
 
     def job_at(self, index):
         return self.model.job_at(self.proxy.mapToSource(index))
+
+    def open_job_menu(self, position):
+        index = self.table.indexAt(position)
+        job = self.job_at(index)
+        key = job.get("_failureKey") if job else None
+        if not key:
+            return
+        self.table.setCurrentIndex(index)
+        self.job_menu.clear()
+        zh = self.model.zh
+        if state_of(job) == "handled":
+            self.job_menu.addAction(tr(zh, "撤销标记", "Undo mark as handled"),
+                                    lambda: self.disposition_requested.emit(key, "restore"))
+        else:
+            self.job_menu.addAction(tr(zh, "标记为已处理", "Mark as handled"),
+                                    lambda: self.disposition_requested.emit(key, "handled"))
+        self.job_menu.addAction(tr(zh, "从列表移除", "Remove from list"),
+                                lambda: self.disposition_requested.emit(key, "removed"))
+        self.job_menu.popup(self.table.viewport().mapToGlobal(position))
+
+    def show_history(self, entries, zh):
+        self.history_entries = entries
+        self.history_button.setText(tr(zh, "失败处理记录", "Failure history"))
+        self.history_button.setVisible(bool(entries))
+
+    def populate_history(self):
+        zh = self.model.zh
+        self.history_menu.clear()
+        for key, row in reversed(self.history_entries.items()):
+            status = (tr(zh, "已移除", "Removed") if row["status"] == "removed"
+                      else tr(zh, "已处理", "Handled"))
+            stamp = row["time"]
+            title = f"{row['host']} / {row['id']} / {row['name']} · {stamp} · {status}"
+            caption = tr(zh, f"恢复 {title}", f"Restore {title}").replace("&", "&&")
+            self.history_menu.addAction(caption, lambda _checked=False, key=key: self.disposition_requested.emit(key, "restore"))
 
     def remember_expansion(self, index, expanded):
         job = self.job_at(index)
@@ -861,7 +913,7 @@ class Details(QWidget):
 
 
 class DragHandle(QWidget):
-    moved = Signal(QPoint)
+    moved = Signal(QPoint, QPoint)
     drag_finished = Signal()
 
     def __init__(self):
@@ -876,7 +928,8 @@ class DragHandle(QWidget):
 
     def mouseMoveEvent(self, event):
         if self.offset is not None and event.buttons() & Qt.MouseButton.LeftButton:
-            self.moved.emit(event.globalPosition().toPoint() - self.offset)
+            pointer = event.globalPosition().toPoint()
+            self.moved.emit(pointer - self.offset, pointer)
             event.accept()
 
     def mouseReleaseEvent(self, event):
@@ -887,8 +940,10 @@ class DragHandle(QWidget):
 
 
 class FloatWindow(QWidget):
+    preferred_width = 335
     details_requested = Signal()
     hide_requested = Signal()
+    move_requested = Signal(QPoint, QPoint)
     position_changed = Signal(QPoint)
 
     def __init__(self):
@@ -899,9 +954,9 @@ class FloatWindow(QWidget):
         self.setAttribute(Qt.WidgetAttribute.WA_ShowWithoutActivating)
         outer = QVBoxLayout(self)
         outer.setContentsMargins(0, 0, 0, 0)
-        frame = QFrame()
+        frame = self.float_panel = QFrame()
         frame.setObjectName("floatPanel")
-        frame.setFixedWidth(335)
+        frame.setFixedWidth(self.preferred_width)
         outer.addWidget(frame)
         layout = QVBoxLayout(frame)
         layout.setContentsMargins(13, 10, 13, 10)
@@ -912,12 +967,12 @@ class FloatWindow(QWidget):
         handle_layout.setContentsMargins(0, 0, 0, 0)
         mark = label()
         mark.setPixmap(make_icon().pixmap(20, 20))
-        title_label = label(APP_NAME, eyebrow=True)
-        for widget in (mark, title_label):
+        self.brand = label(APP_NAME, eyebrow=True)
+        for widget in (mark, self.brand):
             widget.setAttribute(Qt.WidgetAttribute.WA_TransparentForMouseEvents)
             handle_layout.addWidget(widget)
         handle_layout.addStretch(1)
-        self.handle.moved.connect(self.move)
+        self.handle.moved.connect(self.move_requested)
         self.handle.drag_finished.connect(lambda: self.position_changed.emit(self.pos()))
         self.open_button, self.close_button = QPushButton(), QPushButton("×")
         self.close_button.setFixedWidth(30)
@@ -948,6 +1003,20 @@ class FloatWindow(QWidget):
         layout.addWidget(self.footer)
         self.layout().setSizeConstraint(QVBoxLayout.SizeConstraint.SetFixedSize)
 
+    def fit_width(self, available):
+        width = max(1, min(self.preferred_width, available))
+        if width == self.float_panel.width():
+            return
+        self.float_panel.setFixedWidth(width)
+        self.brand.setVisible(width >= 215)
+        for widget in (self.summary, self.footer):
+            set_float_text(widget, widget.property("fullText") or "", width - 28)
+        for _, name, status, _, _ in self.rows:
+            for widget in (name, status):
+                set_float_text(widget, widget.property("fullText") or "", width - 57)
+        self.layout().activate()
+        self.adjustSize()
+
     def render(self, snapshot, zh, busy, error, now):
         self.open_button.setText(tr(zh, "详情", "Details"))
         self.close_button.setAccessibleName(tr(zh, "隐藏浮窗", "Hide float"))
@@ -965,7 +1034,8 @@ class FloatWindow(QWidget):
             summary = tr(zh, "暂无作业", "No jobs to show")
         else:
             summary = tr(zh, f"{len(actual_jobs)} 项作业 · {alerts} 项需关注", f"{len(actual_jobs)} jobs · {alerts} need attention")
-        self.summary.setText(summary)
+        width = self.float_panel.width()
+        set_float_text(self.summary, summary, width - 28)
         updated = snapshot["updated"] if snapshot else now
         roots, children = partition_jobs(jobs)
         candidates = []
@@ -973,7 +1043,7 @@ class FloatWindow(QWidget):
             members = children.get(job_key(job), ())
             flagged = [STATE_ORDER[state_of(child)] for child in members if attention(child)]
             state = state_of(job)
-            if state not in {"resolved", "completed"} or flagged:
+            if state not in {"resolved", "completed", "handled"} or flagged:
                 priority = (min([STATE_ORDER[state], *flagged]), -len(flagged),
                             remaining(job, updated, now) or math.inf)
                 candidates.append((priority, job, members))
@@ -983,7 +1053,7 @@ class FloatWindow(QWidget):
             if row >= len(candidates):
                 continue
             _, job, members = candidates[row]
-            set_float_text(name, job_title(job, zh, demo))
+            set_float_text(name, job_title(job, zh, demo), width - 57)
             eta, progress = remaining(job, updated, now), fraction(job)
             parts = [job["host"], state_label(state_of(job), zh)]
             if is_group(job):
@@ -1001,8 +1071,8 @@ class FloatWindow(QWidget):
                     parts.append(duration(eta, zh))
                 if progress is not None:
                     parts.append(f"{progress:.0%}")
-            set_float_text(status, " · ".join(parts))
+            set_float_text(status, " · ".join(parts), width - 57)
             bar.setVisible(progress is not None)
             if progress is not None:
                 bar.setValue(round(progress * 1000))
-        self.footer.setText(update_text(snapshot, busy, zh))
+        set_float_text(self.footer, update_text(snapshot, busy, zh), width - 28)

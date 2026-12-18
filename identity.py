@@ -13,6 +13,13 @@ PURPOSES = {
 }
 RETRY = re.compile(r"(?i)^(.+?)[_.-](?:retry|rerun)[_.-]?[1-9]\d*$")
 WINDOW = 24 * 3600
+RETENTION = 30 * 86400
+SINGLE_JOB_IDS = {
+    "slurm": re.compile(r"[0-9]+"),
+    "lsf": re.compile(r"[0-9]+(?:@[\w.-]+)?", re.ASCII),
+    "pbs": re.compile(r"[0-9]+(?:\.[\w.-]+)?(?:@[\w.-]+)?", re.ASCII),
+}
+LSF_ARRAY_NAME = re.compile(r"\s*\[[0-9,:%-]+\](?:%[0-9]+)?$")
 ARRAY_IDS = {
     "slurm": re.compile(r"([0-9]+)_([0-9]+)()"),
     "lsf": re.compile(r"([0-9]+)\[([0-9]+)\](@[\w.-]+)?", re.ASCII),
@@ -92,6 +99,139 @@ def fingerprint(row, unit):
     return hashlib.sha256(json.dumps(fields).encode()).hexdigest()
 
 
+def single_job_id(identifier, scheduler):
+    pattern = SINGLE_JOB_IDS.get(scheduler)
+    return pattern is not None and pattern.fullmatch(identifier) is not None
+
+
+def job_number(identifier):
+    match = re.match(r"[0-9]+", identifier)
+    return (match[0].lstrip("0") or "0") if match else None
+
+
+def _proof_key(link):
+    return hashlib.sha256(json.dumps(link, sort_keys=True).encode()).hexdigest()
+
+
+def _current_proof(saved, now):
+    return saved and 0 <= now - saved["seen"] < RETENTION
+
+
+def invalidate_explicit_retry_cache(host, cache, now):
+    """Remove stale explicit links if configuration changed during an outage."""
+    configured = {_proof_key(link) for link in host.get("retryLinks", [])}
+    proofs = cache.get("explicitResolutions", {})
+    retired = set()
+    for key, saved in tuple(proofs.items()):
+        if key not in configured or not _current_proof(saved, now):
+            retired.update((saved["failedId"], saved["retryId"]))
+            del proofs[key]
+    for row in cache.get("rows", []):
+        if row["id"] in retired:
+            row.pop("resolvedBy", None)
+            row.pop("retryOf", None)
+
+
+def _explicit_attempt(row, attempt, host, cwd, state, counts):
+    if (row["host"] != host["name"] or row["state"] != state or row.get("cwd") != cwd
+            or counts[job_number(row["id"])] != 1
+            or not single_job_id(row["id"], host["scheduler"])
+            or (host["scheduler"] == "lsf" and LSF_ARRAY_NAME.search(row["name"]))
+            or any(row.get(field) != attempt[field] for field in ("id", "name", "submitted"))):
+        return False
+    submitted, finished = row.get("submitted"), row.get("finished")
+    return (type(submitted) is int and type(finished) is int
+            and 0 < submitted <= finished)
+
+
+def _explicit_order(old, new, failed, retry, now):
+    earliest_finish = old.get("_finish_lower", old["finished"])
+    latest_submit = new.get("_submit_upper", new["submitted"])
+    for row in (old, new):
+        start = row.get("start_hint")
+        if start is None:
+            continue
+        if not isinstance(start, str) or not re.fullmatch(r"[0-9]{1,16}", start):
+            return False
+        start = int(start)
+        upper = row.get("_start_upper", start)
+        if start > row["finished"] or upper < row["submitted"]:
+            return False
+        if row is old:
+            earliest_finish = max(earliest_finish, start)
+        else:
+            latest_submit = min(latest_submit, upper)
+    if (not old["finished"] <= now + 60 or not new["finished"] <= now + 60
+            or not new["submitted"] <= now):
+        return False
+    if "finishedExact" in failed and "submittedExact" in retry:
+        end, submit = failed["finishedExact"], retry["submittedExact"]
+        return (max(old["submitted"], earliest_finish) <= end <= old["finished"]
+                and new["submitted"] <= submit <= min(latest_submit, new["finished"], now)
+                and end < submit <= end + WINDOW)
+    return ("finishedExact" not in failed and "submittedExact" not in retry
+            and old["finished"] < new["submitted"] <= latest_submit <= earliest_finish + WINDOW)
+
+
+def _row_proof(row):
+    fields = ("id", "name", "submitted", "_submit_upper", "finished", "_finish_lower", "start_hint", "_start_upper", "commandKey")
+    return hashlib.sha256(json.dumps([row.get(field) for field in fields]).encode()).hexdigest()
+
+
+def _link_explicit_retries(rows, host, cache, now):
+    links = host.get("retryLinks", [])
+    if not links:
+        if "explicitResolutions" in cache:
+            cache["explicitResolutions"] = {}
+        return {}
+    claims = Counter(job_number(link[side]["id"]) for link in links for side in ("failed", "retry"))
+    scopes = Counter((link["cwd"], link["unit"]) for link in links)
+    counts = Counter(job_number(row["id"]) for row in rows)
+    by_id = {row["id"]: row for row in rows}
+    previous = cache.get("explicitResolutions", {})
+    proofs = {}
+    rules = host.get("retryUnits", {})
+    units, submissions = defaultdict(set), defaultdict(set)
+    for row in rows:
+        if row["host"] == host.get("name"):
+            match = RETRY.fullmatch(row["name"])
+            unit = rules.get(row["name"]) or (rules.get(match[1]) if match else None)
+            if unit:
+                units[row.get("cwd"), unit].add(row["id"])
+            if type(row.get("submitted")) is int:
+                submissions[row.get("cwd"), row["name"], row["submitted"]].add(row["id"])
+    for link in links:
+        failed, retry = link["failed"], link["retry"]
+        failed_id, retry_id = failed["id"], retry["id"]
+        attempts = {failed_id, retry_id}
+        scope = (link["cwd"], link["unit"])
+        if (scopes[scope] != 1 or any(claims[job_number(i)] != 1 for i in (failed_id, retry_id))
+                or units[scope] - attempts
+                or any(submissions[link["cwd"], side["name"], side["submitted"]] - attempts
+                       for side in (failed, retry))):
+            continue
+        old, new = by_id.get(failed_id), by_id.get(retry_id)
+        if old is None or not _explicit_attempt(old, failed, host, link["cwd"], "failed", counts):
+            continue
+        key = _proof_key(link)
+        saved = previous.get(key)
+        old_proof = _row_proof(old)
+        if new is None:
+            if (_current_proof(saved, now) and saved["old"] == old_proof
+                    and not counts[job_number(retry_id)] and old["finished"] <= now + 60):
+                old["resolvedBy"] = retry_id
+                proofs[key] = saved
+            continue
+        if (not _explicit_attempt(new, retry, host, link["cwd"], "completed", counts)
+                or not _explicit_order(old, new, failed, retry, now)):
+            continue
+        old["resolvedBy"] = retry_id
+        new["retryOf"] = failed_id
+        proofs[key] = {"failedId": failed_id, "retryId": retry_id, "old": old_proof, "seen": now}
+    cache["explicitResolutions"] = proofs
+    return claims
+
+
 def identify(rows, host, cache, now):
     """Operate within one scheduler response; preserve raw scheduler states."""
     groups = defaultdict(list)
@@ -110,10 +250,12 @@ def identify(rows, host, cache, now):
                    ("unit", unit) if unit else ("base", base))
             groups[key].append(row)
 
+    explicit = _link_explicit_retries(rows, host, cache, now)
     previous = cache.get("resolutions", {})
     retained = {}
     for key, members in groups.items():
-        if any(ids[r["id"]] != 1 for r in members):
+        if any(ids[r["id"]] != 1 or (explicit and job_number(r["id"]) in explicit)
+               for r in members):
             continue
         failures = [r for r in members if r["state"] == "failed"]
         if len(failures) != 1:
@@ -126,7 +268,8 @@ def identify(rows, host, cache, now):
         token = fingerprint(old, unit)
         saved = previous.get(token)
         others = [r for r in members if r is not old]
-        if not others and saved and not ids[saved["id"]] and 0 <= now-saved["seen"] < 30*86400:
+        if (not others and _current_proof(saved, now) and not ids[saved["id"]]
+                and job_number(saved["id"]) not in explicit):
             old["resolvedBy"] = saved["id"]
             retained[token] = saved
             continue
@@ -147,6 +290,9 @@ def identify(rows, host, cache, now):
     for row in rows:
         row.pop("commandKey", None)
         row.pop("cwd", None)
+        row.pop("_finish_lower", None)
+        row.pop("_submit_upper", None)
+        row.pop("_start_upper", None)
 
 
 def _array_member(row, scheduler):

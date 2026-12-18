@@ -63,7 +63,7 @@ private func translatedError(_ message: String) -> String {
 }
 
 enum JobState: String, CaseIterable {
-    case running, queued, failed, completed, stalled, unknown, stale, paused, resolved
+    case running, queued, failed, completed, stalled, unknown, stale, paused, resolved, handled
 
     init(value: String) {
         self = Self(rawValue: value) ?? .unknown
@@ -80,6 +80,7 @@ enum JobState: String, CaseIterable {
         case .stale: tr("状态过期", "Stale")
         case .paused: tr("已暂停", "Paused")
         case .resolved: tr("已解决", "Resolved")
+        case .handled: tr("已处理", "Handled")
         }
     }
 
@@ -90,7 +91,7 @@ enum JobState: String, CaseIterable {
         case .failed: .red
         case .completed: .green
         case .stalled: .orange
-        case .unknown, .stale, .resolved: .secondary
+        case .unknown, .stale, .resolved, .handled: .secondary
         case .paused: .purple
         }
     }
@@ -108,12 +109,42 @@ enum JobState: String, CaseIterable {
         case .paused: 4
         case .stale, .unknown: 5
         case .completed: 6
-        case .resolved: 7
+        case .resolved, .handled: 7
         }
     }
 }
 
-struct Job: Decodable {
+enum FailureDisposition: String, Codable {
+    case handled, removed
+
+    var label: String {
+        switch self {
+        case .handled: tr("已处理", "Handled")
+        case .removed: tr("已移除", "Removed")
+        }
+    }
+}
+
+struct FailureIdentity: Codable, Hashable {
+    let host: String
+    let id: String
+    let name: String
+    let submitted: Double?
+    let attempt: String?
+    let start: String?
+    let finished: Double?
+    let generation: Int?
+    let stamp: Double?
+}
+
+struct FailureHistoryEntry: Codable, Identifiable {
+    let id: FailureIdentity
+    let job: Job
+    let disposition: FailureDisposition
+    let changedAt: Date
+}
+
+struct Job: Codable {
     let host: String
     let id: String
     let name: String
@@ -141,13 +172,54 @@ struct Job: Decodable {
     let accepted: Int?
     let done: Double?
     let total: Double?
+    let submitted: Double?
+    let attempt: String?
+    let start_hint: String?
+    let finished: Double?
+    let stamp: Double?
+    private(set) var staleFailure: Bool?
+    private(set) var localDisposition: FailureDisposition? = nil
+
+    private enum CodingKeys: String, CodingKey {
+        case host, id, name, state, progress, eta, etaSource, etaReason, eta_spread, elapsed, note
+        case group, project, purpose, resolvedBy, retryOf, parentId, role, unitIndex, progressBasis
+        case generation, generations, generationSize, generationDone, accepted, done, total
+        case submitted, attempt, start_hint, finished, stamp
+        case staleFailure = "_staleFailure"
+    }
 
     var key: [String] { [host, id] }
     var parentKey: [String]? { parentId.map { [host, $0] } }
     var status: JobState {
         let reported = JobState(value: state)
         if reported == .failed && resolvedBy?.isEmpty == false { return .resolved }
+        if localDisposition == .handled { return .handled }
         return reported
+    }
+    var failureIdentity: FailureIdentity? {
+        guard !host.isEmpty, !id.isEmpty, !name.isEmpty else { return nil }
+        let isRecordedAttempt = isSummary || id.hasPrefix("bg-")
+        if isRecordedAttempt {
+            guard let attempt, !attempt.isEmpty else { return nil }
+            // Campaign rows can fail more than once under the same run ID.
+            if isSummary && stamp == nil { return nil }
+        } else {
+            guard let submitted, submitted > 0 else { return nil }
+        }
+        return FailureIdentity(host: host, id: id, name: name, submitted: isRecordedAttempt ? nil : submitted,
+                               attempt: attempt?.isEmpty == false ? attempt : nil, start: start_hint, finished: finished,
+                               generation: isSummary ? generation : nil, stamp: isSummary ? stamp : nil)
+    }
+    var acceptsFailureAction: Bool {
+        state == "failed" && resolvedBy?.isEmpty != false
+    }
+    var acceptsStoredFailureAction: Bool {
+        acceptsFailureAction || (state == "stale" && staleFailure == true && resolvedBy?.isEmpty != false)
+    }
+    func applying(_ disposition: FailureDisposition) -> Self {
+        var job = self
+        job.localDisposition = disposition
+        return job
     }
     var isResolvedFailure: Bool {
         status == .resolved || (status == .stale && resolvedBy?.isEmpty == false)
@@ -265,8 +337,18 @@ struct Job: Decodable {
 
     static func location(host: String, id: String) -> String { "\(host) · \(id)" }
 
+    static func uniqueKeys(in jobs: [Job]) -> Set<[String]> {
+        var seen: Set<[String]> = []
+        var duplicates: Set<[String]> = []
+        for job in jobs where !seen.insert(job.key).inserted {
+            duplicates.insert(job.key)
+        }
+        return seen.subtracting(duplicates)
+    }
+
     func markedStale() -> Self {
         var job = self
+        job.staleFailure = acceptsStoredFailureAction
         job.state = "stale"
         job.eta = nil
         job.etaSource = nil
@@ -566,19 +648,31 @@ enum Collector {
 
 @MainActor
 final class Monitor: ObservableObject {
-    @Published private(set) var snapshot: Snapshot?
+    static let failureHistoryKey = "HPCFailureHistory"
+    @Published private(set) var snapshot: Snapshot? {
+        didSet { uniqueJobKeys = Job.uniqueKeys(in: snapshot?.jobs ?? []) }
+    }
     @Published private(set) var collecting = false
     @Published private(set) var refreshError: String?
     @Published private(set) var alertObservationError: String?
     @Published private(set) var interfaceLanguage = languagePreference
+    @Published private(set) var failureHistory: [FailureHistoryEntry]
     @Published var desktopVisible = false
 
     private var observedAlerts = Data("{}".utf8)
+    private var uniqueJobKeys: Set<[String]> = []
+    private var failureHistoryRevision = 0
+    private let failureDefaults: UserDefaults?
     let isDemo: Bool
     var didChange: (() -> Void)?
 
-    init(isDemo: Bool) {
+    init(isDemo: Bool, failureDefaults: UserDefaults? = nil) {
         self.isDemo = isDemo
+        let store = failureDefaults ?? (isDemo || fixturePath != nil ? nil : UserDefaults.standard)
+        self.failureDefaults = store
+        self.failureHistory = store?.data(forKey: Self.failureHistoryKey).flatMap {
+            try? JSONDecoder().decode([FailureHistoryEntry].self, from: $0)
+        } ?? []
     }
 
     var isOffline: Bool { isDemo || fixturePath != nil }
@@ -608,8 +702,18 @@ final class Monitor: ObservableObject {
     }
     var updateDate: Date? { snapshot.map { Date(timeIntervalSince1970: $0.updated) } }
 
+    private var displayedJobs: [Job] {
+        let dispositions = Dictionary(failureHistory.map { ($0.id, $0.disposition) },
+                                      uniquingKeysWith: { first, _ in first })
+        return snapshot?.jobs.compactMap { job in
+            guard uniqueJobKeys.contains(job.key), job.acceptsStoredFailureAction, let id = job.failureIdentity,
+                  let disposition = dispositions[id] else { return job }
+            return disposition == .removed ? nil : job.applying(disposition)
+        } ?? []
+    }
+
     var jobs: [Job] {
-        snapshot?.jobs.sorted { first, second in
+        displayedJobs.sorted { first, second in
             if (first.eta != nil) != (second.eta != nil) { return first.eta != nil }
             if let a = first.eta, let b = second.eta, a != b { return a < b }
             if first.status.priority != second.status.priority {
@@ -617,24 +721,55 @@ final class Monitor: ObservableObject {
             }
             if first.host != second.host { return first.host < second.host }
             return first.title.localizedStandardCompare(second.title) == .orderedAscending
-        } ?? []
+        }
     }
 
     var sections: [JobSection] { JobSection.partition(jobs) }
 
     var compactJobs: [JobSection] {
-        let visible = sections.filter { !$0.job.isResolvedFailure }
+        let visible = sections.filter { !$0.job.isResolvedFailure && ($0.job.status != .handled || !$0.children.isEmpty) }
         return visible.filter { $0.alertCount > 0 } + visible.filter { $0.alertCount == 0 }
     }
 
     var attentionCount: Int {
-        snapshot?.jobs.count { !$0.isSummary && $0.requiresAttention } ?? 0
+        displayedJobs.count { !$0.isSummary && $0.requiresAttention }
     }
 
     func count(where includes: (JobState) -> Bool) -> Int {
-        snapshot?.jobs.reduce(into: 0) { count, job in
+        displayedJobs.reduce(into: 0) { count, job in
             if !job.isSummary && includes(job.status) { count += 1 }
-        } ?? 0
+        }
+    }
+
+    func canManageFailure(_ job: Job) -> Bool {
+        job.acceptsFailureAction && job.failureIdentity != nil && uniqueJobKeys.contains(job.key)
+    }
+
+    var reportedFailures: Set<FailureIdentity> {
+        Set(snapshot?.jobs.filter {
+            uniqueJobKeys.contains($0.key) && $0.acceptsStoredFailureAction
+        }.compactMap(\.failureIdentity) ?? [])
+    }
+
+    func manageFailure(_ job: Job, as disposition: FailureDisposition) {
+        guard let id = job.failureIdentity, canManageFailure(job),
+              let current = snapshot?.jobs.first(where: {
+                  $0.acceptsFailureAction && $0.failureIdentity == id
+              }) else { return }
+        saveFailureHistory([FailureHistoryEntry(id: id, job: current, disposition: disposition, changedAt: Date())]
+                           + failureHistory.filter { $0.id != id })
+    }
+
+    func restoreFailure(_ id: FailureIdentity) {
+        saveFailureHistory(failureHistory.filter { $0.id != id })
+    }
+
+    private func saveFailureHistory(_ entries: [FailureHistoryEntry]) {
+        guard let data = try? JSONEncoder().encode(entries) else { return }
+        failureDefaults?.set(data, forKey: Self.failureHistoryKey)
+        failureHistory = entries
+        failureHistoryRevision += 1
+        didChange?()
     }
 
     func refresh() {
@@ -655,7 +790,7 @@ final class Monitor: ObservableObject {
                 let result = try await Collector.read()
                 refreshError = nil
                 snapshot = result.snapshot
-                await observeTransitions(result.data)
+                await observeTransitions(result.data, jobs: result.snapshot.jobs)
             } catch {
                 refreshError = error.localizedDescription
                 if !isDemo, let previous = snapshot {
@@ -666,15 +801,40 @@ final class Monitor: ObservableObject {
         }
     }
 
-    private func observeTransitions(_ data: Data) async {
+    static func alertSnapshot(_ data: Data, jobs: [Job], history: [FailureHistoryEntry]) throws -> Data {
+        let managed = Set(history.map(\.id))
+        guard !managed.isEmpty,
+              var snapshot = try JSONSerialization.jsonObject(with: data) as? [String: Any],
+              var rows = snapshot["jobs"] as? [[String: Any]], rows.count == jobs.count else { return data }
+        let uniqueKeys = Job.uniqueKeys(in: jobs)
+        var changed = false
+        for (index, job) in jobs.enumerated() where uniqueKeys.contains(job.key) && job.acceptsFailureAction {
+            if let id = job.failureIdentity, managed.contains(id) {
+                rows[index]["locallyHandled"] = true
+                changed = true
+            }
+        }
+        guard changed else { return data }
+        snapshot["jobs"] = rows
+        return try JSONSerialization.data(withJSONObject: snapshot)
+    }
+
+    private func observeTransitions(_ data: Data, jobs: [Job]) async {
         guard !isOffline else { return }
         let defaults = UserDefaults.standard
         let events = defaults.stringArray(forKey: AlertEvent.preferencesKey) ?? AlertEvent.defaults
-        let notices: [AlertNotice]
+        var notices: [AlertNotice]
         do {
-            (observedAlerts, notices) = try await JobAlerts.observe(
-                snapshot: data, previous: observedAlerts, events: events, zh: tr("zh", "en") == "zh"
-            )
+            while true {
+                let revision = failureHistoryRevision
+                let payload = try Self.alertSnapshot(data, jobs: jobs, history: failureHistory)
+                let (next, pending) = try await JobAlerts.observe(
+                    snapshot: payload, previous: observedAlerts, events: events, zh: tr("zh", "en") == "zh"
+                )
+                guard revision == failureHistoryRevision else { continue }
+                (observedAlerts, notices) = (next, pending)
+                break
+            }
             alertObservationError = nil
         } catch {
             observedAlerts = Data("{}".utf8)
@@ -880,6 +1040,7 @@ struct EstimateDetails: View {
 struct JobDetailRow: View {
     let asOf: Date
     let job: Job
+    let monitor: Monitor
     let availableJobKeys: Set<[String]>
     let showRelatedJob: (String) -> Void
 
@@ -894,6 +1055,7 @@ struct JobDetailRow: View {
             VStack(alignment: .leading, spacing: 5) {
                 Text(job.title)
                     .font(.callout.weight(.semibold))
+                    .foregroundStyle(job.status == .handled ? .secondary : .primary)
                     .lineLimit(1)
                     .help(job.title)
                 let identity = [job.roleLabel, job.unitLabel, job.location,
@@ -953,6 +1115,9 @@ struct JobDetailRow: View {
         .overlay {
             RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line)
         }
+        .contextMenu {
+            FailureJobActions(job: job, monitor: monitor)
+        }
     }
 
     @ViewBuilder
@@ -975,10 +1140,33 @@ struct JobDetailRow: View {
     }
 }
 
+struct FailureJobActions: View {
+    let job: Job
+    let monitor: Monitor
+
+    var body: some View {
+        if monitor.canManageFailure(job), let id = job.failureIdentity {
+            if job.localDisposition == .handled {
+                Button(tr("恢复关注", "Restore to Attention")) {
+                    monitor.restoreFailure(id)
+                }
+            } else {
+                Button(tr("标记为已处理", "Mark as Handled")) {
+                    monitor.manageFailure(job, as: .handled)
+                }
+            }
+            Button(tr("从列表移除", "Remove from List")) {
+                monitor.manageFailure(job, as: .removed)
+            }
+        }
+    }
+}
+
 struct JobGroupRow: View {
     let asOf: Date
     let section: JobSection
     let visibleChildren: [Job]
+    let monitor: Monitor
     let availableJobKeys: Set<[String]>
     @Binding var isExpanded: Bool
     let showRelatedJob: (String) -> Void
@@ -1011,6 +1199,9 @@ struct JobGroupRow: View {
                 Spacer(minLength: 0)
                 StatePill(state: job.status)
             }
+            .contextMenu {
+                FailureJobActions(job: job, monitor: monitor)
+            }
             groupProgress
             groupActivity
             if let note = job.note, !note.isEmpty {
@@ -1021,7 +1212,8 @@ struct JobGroupRow: View {
             }
             if isExpanded {
                 ForEach(visibleChildren, id: \.key) { child in
-                    JobDetailRow(asOf: asOf, job: child, availableJobKeys: availableJobKeys, showRelatedJob: showRelatedJob)
+                    JobDetailRow(asOf: asOf, job: child, monitor: monitor,
+                                 availableJobKeys: availableJobKeys, showRelatedJob: showRelatedJob)
                 }
             }
         }
@@ -1040,6 +1232,7 @@ struct JobGroupRow: View {
             VStack(alignment: .leading, spacing: 2) {
                 Text(job.title)
                     .font(.callout.weight(.semibold))
+                    .foregroundStyle(job.status == .handled ? .secondary : .primary)
                     .lineLimit(1)
                     .help(job.title)
                 Text(job.host)
@@ -1144,7 +1337,7 @@ struct JobGroupRow: View {
 }
 
 enum Filter: CaseIterable, Identifiable {
-    case all, active, queued, attention, completed, resolved
+    case all, active, queued, attention, completed, resolved, history
 
     var id: Self { self }
 
@@ -1156,6 +1349,7 @@ enum Filter: CaseIterable, Identifiable {
         case .attention: tr("需关注", "Needs attention")
         case .completed: JobState.completed.label
         case .resolved: JobState.resolved.label
+        case .history: tr("处理记录", "Failure History")
         }
     }
 
@@ -1167,24 +1361,63 @@ enum Filter: CaseIterable, Identifiable {
         case .attention: job.requiresAttention
         case .completed: job.status == .completed
         case .resolved: job.isResolvedFailure
+        case .history: false
+        }
+    }
+}
+
+extension Job {
+    func matchesSearch(_ needle: String) -> Bool {
+        if needle.isEmpty { return true }
+        return [title, name, location, id, group, purpose, note, isGroup ? tr("作业组", "Job group") : nil,
+                resolvedBy, retryOf, unitLabel, roleLabel, status.label].contains {
+            $0?.localizedCaseInsensitiveContains(needle) == true
         }
     }
 }
 
 extension JobSection {
     func matchingChildren(needle: String, filter: Filter) -> [Job]? {
-        func matches(_ job: Job) -> Bool {
-            if needle.isEmpty { return true }
-            return [job.title, job.name, job.location, job.id, job.group, job.purpose, job.note,
-                    job.isGroup ? tr("作业组", "Job group") : nil,
-                    job.resolvedBy, job.retryOf, job.unitLabel, job.roleLabel, job.status.label].contains {
-                $0?.localizedCaseInsensitiveContains(needle) == true
+        let parentMatches = job.matchesSearch(needle)
+        let visible = children.filter { filter.includes($0) && (parentMatches || $0.matchesSearch(needle)) }
+        return (parentMatches && filter.includes(job)) || !visible.isEmpty ? visible : nil
+    }
+}
+
+struct FailureHistoryRow: View {
+    let entry: FailureHistoryEntry
+    let isReported: Bool
+    let restore: () -> Void
+
+    var body: some View {
+        HStack(alignment: .top, spacing: 10) {
+            VStack(alignment: .leading, spacing: 5) {
+                Text(entry.job.title).font(.callout.weight(.semibold))
+                Text(entry.job.location)
+                if let finished = entry.job.finished {
+                    let time = Date(timeIntervalSince1970: finished).formatted(.dateTime.year().month().day().hour().minute())
+                    Text(tr("失败时间 \(time)", "Failed at \(time)"))
+                }
+                if !isReported {
+                    Text(tr("目前未采集到这次失败。恢复后，系统若再次采集到这次失败，列表会重新显示它。",
+                            "This failure is absent from the latest collection. After restoring it, it appears in the list if collected again."))
+                        .fixedSize(horizontal: false, vertical: true)
+                }
+            }
+            Spacer(minLength: 4)
+            VStack(alignment: .trailing, spacing: 5) {
+                Text(entry.disposition.label).fontWeight(.semibold)
+                Text(entry.changedAt.formatted(.dateTime.year().month().day().hour().minute()))
+                Button(tr("恢复", "Restore"), action: restore)
             }
         }
-
-        let parentMatches = matches(job)
-        let visible = children.filter { filter.includes($0) && (parentMatches || matches($0)) }
-        return (parentMatches && filter.includes(job)) || !visible.isEmpty ? visible : nil
+        .font(.caption)
+        .foregroundStyle(.secondary)
+        .padding(12)
+        .background(Palette.tile, in: RoundedRectangle(cornerRadius: 10))
+        .overlay {
+            RoundedRectangle(cornerRadius: 10).strokeBorder(Palette.line)
+        }
     }
 }
 
@@ -1201,7 +1434,8 @@ struct Dashboard: View {
     private var isFiltering: Bool { !needle.isEmpty || filter != .all }
 
     private var matchingSections: [(section: JobSection, children: [Job])] {
-        monitor.sections.compactMap { section in
+        guard filter != .history else { return [] }
+        return monitor.sections.compactMap { section in
             section.matchingChildren(needle: needle, filter: filter).map { children in
                 (section, children)
             }
@@ -1216,7 +1450,7 @@ struct Dashboard: View {
     var body: some View {
         let sections = matchingSections
         let asOf = monitor.updateDate ?? Date()
-        let availableJobKeys = Set(monitor.snapshot?.jobs.map(\.key) ?? [])
+        let availableJobKeys = Set(monitor.jobs.map(\.key))
         VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 15) {
                 HStack(spacing: 11) {
@@ -1301,7 +1535,9 @@ struct Dashboard: View {
                         .padding(10)
                         .background(.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
                     }
-                    if sections.isEmpty {
+                    if filter == .history {
+                        failureHistory
+                    } else if sections.isEmpty {
                         Text(emptyMessage)
                             .font(.callout)
                             .foregroundStyle(.secondary)
@@ -1313,6 +1549,7 @@ struct Dashboard: View {
                             if section.job.isGroup {
                                 JobGroupRow(
                                     asOf: asOf, section: section, visibleChildren: children,
+                                    monitor: monitor,
                                     availableJobKeys: availableJobKeys,
                                     isExpanded: Binding(
                                         get: { groupExpansion[section.id] ?? isFiltering },
@@ -1321,7 +1558,8 @@ struct Dashboard: View {
                                     showRelatedJob: revealJob
                                 )
                             } else {
-                                JobDetailRow(asOf: asOf, job: section.job, availableJobKeys: availableJobKeys, showRelatedJob: revealJob)
+                                JobDetailRow(asOf: asOf, job: section.job, monitor: monitor,
+                                             availableJobKeys: availableJobKeys, showRelatedJob: revealJob)
                             }
                         }
                     }
@@ -1331,11 +1569,30 @@ struct Dashboard: View {
             .scrollBounceBehavior(.basedOnSize)
         }
         .background(Palette.canvas)
-        .frame(minWidth: 570, minHeight: 390)
         .tint(Palette.teal)
         .id(monitor.interfaceLanguage)
         .onChange(of: query) { groupExpansion.removeAll() }
         .onChange(of: filter) { groupExpansion.removeAll() }
+    }
+
+    @ViewBuilder private var failureHistory: some View {
+        let history = monitor.failureHistory.filter { $0.job.matchesSearch(needle) }
+        let reported = monitor.reportedFailures
+        if history.isEmpty {
+            Text(needle.isEmpty ? tr("暂无处理记录", "No failure history") : emptyMessage)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .frame(maxWidth: .infinity)
+                .padding(.vertical, 28)
+        } else {
+            LazyVStack(spacing: 7) {
+                ForEach(history) { entry in
+                    FailureHistoryRow(entry: entry, isReported: reported.contains(entry.id)) {
+                        monitor.restoreFailure(entry.id)
+                    }
+                }
+            }
+        }
     }
 
     private var emptyMessage: String {
@@ -1448,10 +1705,42 @@ struct MenuView: View {
     let openSettings: () -> Void
     let refresh: () -> Void
     let quit: () -> Void
+    var measurementLimit: Int? = nil
 
     var body: some View {
-        let jobs = monitor.compactJobs.prefix(5)
+        let jobs = monitor.compactJobs
         let needsSetup = monitor.requiresSetup
+        VStack(alignment: .leading, spacing: 12) {
+            header(needsSetup: needsSetup)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+            if !needsSetup, !jobs.isEmpty {
+                Divider()
+                if let measurementLimit {
+                    VStack(spacing: 8) {
+                        jobRows(jobs.prefix(measurementLimit))
+                    }
+                } else {
+                    ScrollView {
+                        LazyVStack(spacing: 8) {
+                            jobRows(jobs[...])
+                        }
+                    }
+                    .scrollBounceBehavior(.basedOnSize)
+                }
+            }
+            Divider()
+            footer(needsSetup: needsSetup)
+                .fixedSize(horizontal: false, vertical: true)
+                .layoutPriority(1)
+        }
+        .frame(width: 320, alignment: .leading)
+        .padding(12)
+        .tint(Palette.teal)
+        .id(monitor.interfaceLanguage)
+    }
+
+    private func header(needsSetup: Bool) -> some View {
         VStack(alignment: .leading, spacing: 12) {
             HStack(spacing: 9) {
                 Mark(size: 32)
@@ -1490,34 +1779,30 @@ struct MenuView: View {
                         .foregroundStyle(.secondary)
                         .help(monitor.errors.joined(separator: "\n"))
                 }
-                if !jobs.isEmpty {
-                    Divider()
-                    VStack(spacing: 8) {
-                        ForEach(jobs) { section in
-                            CompactJob(asOf: monitor.updateDate ?? Date(), section: section)
-                        }
-                    }
-                }
-            }
-            Divider()
-            HStack(spacing: 6) {
-                if !needsSetup {
-                    Button(tr("查看详情", "Details"), action: openDashboard)
-                        .keyboardShortcut(.defaultAction)
-                    Button(monitor.desktopVisible ? tr("隐藏浮窗", "Hide Panel") : tr("显示浮窗", "Show Panel"), action: toggleDesktop)
-                }
-                if !monitor.isOffline {
-                    Button(tr("设置", "Settings"), action: openSettings)
-                        .keyboardShortcut(",", modifiers: .command)
-                }
-                Spacer(minLength: 0)
-                Button(tr("退出", "Quit"), action: quit)
             }
         }
-        .frame(width: 320, alignment: .leading)
-        .padding(12)
-        .tint(Palette.teal)
-        .id(monitor.interfaceLanguage)
+    }
+
+    private func jobRows(_ jobs: ArraySlice<JobSection>) -> some View {
+        ForEach(jobs) { section in
+            CompactJob(asOf: monitor.updateDate ?? Date(), section: section)
+        }
+    }
+
+    private func footer(needsSetup: Bool) -> some View {
+        HStack(spacing: 6) {
+            if !needsSetup {
+                Button(tr("查看详情", "Details"), action: openDashboard)
+                    .keyboardShortcut(.defaultAction)
+                Button(monitor.desktopVisible ? tr("隐藏浮窗", "Hide Panel") : tr("显示浮窗", "Show Panel"), action: toggleDesktop)
+            }
+            if !monitor.isOffline {
+                Button(tr("设置", "Settings"), action: openSettings)
+                    .keyboardShortcut(",", modifiers: .command)
+            }
+            Spacer(minLength: 0)
+            Button(tr("退出", "Quit"), action: quit)
+        }
     }
 
     private func countLabel(_ label: String, _ value: Int, _ color: Color) -> some View {
@@ -1622,10 +1907,28 @@ final class DesktopHostingView: NSHostingView<DesktopView> {
     override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
 }
 
+enum WindowPlacement {
+    static func fittedFrame(_ frame: CGRect, within visible: CGRect) -> CGRect {
+        let width = min(visible.width, frame.width)
+        let height = min(visible.height, frame.height)
+        return CGRect(x: min(visible.maxX - width, max(visible.minX, frame.minX)),
+                      y: min(visible.maxY - height, max(visible.minY, frame.minY)),
+                      width: width, height: height)
+    }
+
+    static func popoverBounds(visible: CGRect, anchorBottom: CGFloat) -> CGRect {
+        let top = min(visible.maxY, anchorBottom)
+        let height = max(0, min(floor(visible.height * 0.8), top - visible.minY))
+        return CGRect(x: visible.minX, y: top - height, width: visible.width, height: height)
+    }
+}
+
 @MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCenterDelegate {
     private let monitor = Monitor(isDemo: demoLaunch)
     private let popover = NSPopover()
+    private var menuDisplay: NSNumber?
+    private var menuPointerX: CGFloat?
     private var statusItem: NSStatusItem?
     private var dashboard: NSWindow?
     private var desktopPanel: NSPanel?
@@ -1637,7 +1940,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
     private let launchKey = "HPCDidOpenDashboard"
 
     func applicationDidFinishLaunching(_ notification: Notification) {
-        monitor.didChange = { [weak self] in self?.updateMenuIcon() }
+        monitor.didChange = { [weak self] in
+            self?.updateMenuIcon()
+            self?.resizeOpenMenu()
+        }
+        NotificationCenter.default.addObserver(
+            self, selector: #selector(screenParametersChanged),
+            name: NSApplication.didChangeScreenParametersNotification, object: nil
+        )
         setupMenu()
         if monitor.isOffline {
             setDesktopVisible(true)
@@ -1740,15 +2050,23 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         item.button?.action = #selector(toggleMenu)
         item.button?.imagePosition = .imageLeading
         popover.behavior = .transient
-        popover.contentViewController = NSHostingController(rootView: MenuView(
+        popover.animates = false
+        let controller = NSHostingController(rootView: menuView())
+        controller.sizingOptions = []
+        popover.contentViewController = controller
+        updateMenuIcon()
+    }
+
+    private func menuView(measurementLimit: Int? = nil) -> MenuView {
+        MenuView(
             monitor: monitor,
             openDashboard: { [weak self] in self?.openDashboard() },
             toggleDesktop: { [weak self] in self?.toggleDesktop() },
             openSettings: { [weak self] in self?.openSettings() },
             refresh: { [weak self] in self?.refresh() },
-            quit: { NSApp.terminate(nil) }
-        ))
-        updateMenuIcon()
+            quit: { NSApp.terminate(nil) },
+            measurementLimit: measurementLimit
+        )
     }
 
     private func updateMenuIcon() {
@@ -1776,8 +2094,98 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
         if popover.isShown {
             popover.performClose(nil)
         } else {
+            let pointer = NSEvent.mouseLocation
+            let clicked = NSApp.currentEvent?.type == .leftMouseUp || NSApp.currentEvent?.type == .leftMouseDown
+            let screen = (clicked ? NSScreen.screens.first { $0.frame.contains(pointer) } : nil) ?? button.window?.screen
+            menuDisplay = screen.map(displayNumber)
+            menuPointerX = clicked ? pointer.x : nil
+            guard let bounds = menuBounds(for: button) else { return }
+            sizeMenu(within: bounds)
             popover.show(relativeTo: button.bounds, of: button, preferredEdge: .minY)
+            settleMenuFrame()
         }
+    }
+
+    private func displayNumber(_ screen: NSScreen) -> NSNumber {
+        screen.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber ?? 0
+    }
+
+    private func menuScreen(for button: NSStatusBarButton) -> NSScreen? {
+        NSScreen.screens.first { displayNumber($0) == menuDisplay } ?? button.window?.screen ?? NSScreen.main
+    }
+
+    private func menuAnchor(for button: NSStatusBarButton, on screen: NSScreen) -> CGRect? {
+        guard let window = button.window else { return nil }
+        let anchor = window.convertToScreen(button.convert(button.bounds, to: nil))
+        return screen.frame.intersects(anchor) && anchor.minY > screen.visibleFrame.midY ? anchor : nil
+    }
+
+    private func menuBounds(for button: NSStatusBarButton) -> CGRect? {
+        let screen = menuScreen(for: button)
+        guard let screen else { return nil }
+        let bottom = menuAnchor(for: button, on: screen)?.minY
+        return WindowPlacement.popoverBounds(visible: screen.visibleFrame, anchorBottom: bottom ?? screen.visibleFrame.maxY)
+    }
+
+    private func sizeMenu(within bounds: CGRect, chrome: CGFloat = 28) {
+        let available = max(1, bounds.height - chrome)
+        // A job row plus its spacing always takes more than ten points.
+        let rowLimit = Int(available / 10) + 1
+        let natural = NSHostingView(rootView: menuView(measurementLimit: rowLimit)).fittingSize
+        let height = min(ceil(natural.height), available)
+        popover.contentSize = CGSize(width: ceil(natural.width), height: height)
+    }
+
+    private func resizeOpenMenu() {
+        guard popover.isShown, let button = statusItem?.button, let bounds = menuBounds(for: button) else { return }
+        sizeMenu(within: bounds)
+        settleMenuFrame()
+    }
+
+    private func settleMenuFrame() {
+        DispatchQueue.main.async { [weak self] in
+            guard let self, self.popover.isShown, let button = self.statusItem?.button,
+                  let screen = self.menuScreen(for: button),
+                  let bounds = self.menuBounds(for: button),
+                  let window = self.popover.contentViewController?.view.window else { return }
+            if window.frame.height > bounds.height {
+                let chrome = max(28, window.frame.height - self.popover.contentSize.height)
+                self.sizeMenu(within: bounds, chrome: chrome)
+            }
+            var proposed = window.frame
+            if self.menuAnchor(for: button, on: screen) == nil, let pointerX = self.menuPointerX {
+                proposed.origin.x = pointerX - proposed.width / 2
+            }
+            let fitted = WindowPlacement.fittedFrame(proposed, within: bounds)
+            if window.frame.origin != fitted.origin {
+                window.setFrameOrigin(fitted.origin)
+            }
+        }
+    }
+
+    @objc private func screenParametersChanged() {
+        if let dashboard, dashboard.isVisible { fitOnScreen(dashboard) }
+        if let desktopPanel, desktopPanel.isVisible { fitOnScreen(desktopPanel) }
+        resizeOpenMenu()
+    }
+
+    private func fitOnScreen(_ window: NSWindow) {
+        let originalFrame = window.frame
+        let best = NSScreen.screens.max { first, second in
+            func overlap(_ screen: NSScreen) -> CGFloat {
+                let intersection = screen.frame.intersection(originalFrame)
+                return intersection.isNull ? 0 : intersection.width * intersection.height
+            }
+            return overlap(first) < overlap(second)
+        }
+        let screen = best.flatMap { $0.frame.intersects(originalFrame) ? $0 : nil } ?? NSScreen.main
+        guard let screen else { return }
+        let fitted = WindowPlacement.fittedFrame(originalFrame, within: screen.visibleFrame)
+        if window === dashboard {
+            let maxContent = window.contentRect(forFrameRect: screen.visibleFrame)
+            window.contentMinSize = CGSize(width: min(570, maxContent.width), height: min(390, maxContent.height))
+        }
+        if originalFrame != fitted { window.setFrame(fitted, display: true) }
     }
 
     private func openDemo() {
@@ -1870,12 +2278,14 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             window.title = monitor.isDemo ? tr("ClusterETA · 演示", "ClusterETA · Demo") : "ClusterETA"
             window.isReleasedWhenClosed = false
             window.contentMinSize = CGSize(width: 570, height: 390)
-            window.contentView = NSHostingView(rootView: Dashboard(
+            let view = NSHostingView(rootView: Dashboard(
                 monitor: monitor,
                 toggleDesktop: { [weak self] in self?.toggleDesktop() },
                 openSettings: { [weak self] in self?.openSettings() },
                 refresh: { [weak self] in self?.refresh() }
             ))
+            view.sizingOptions = []
+            window.contentView = view
             window.center()
             if !monitor.isOffline {
                 window.setFrameAutosaveName("HPCDashboard")
@@ -1883,6 +2293,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             }
             dashboard = window
         }
+        fitOnScreen(window)
         NSApp.activate(ignoringOtherApps: true)
         window.makeKeyAndOrderFront(nil)
     }
@@ -1893,6 +2304,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return
         }
         setDesktopVisible(!monitor.desktopVisible)
+        resizeOpenMenu()
     }
 
     private func setDesktopVisible(_ show: Bool) {
@@ -1905,6 +2317,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             return
         }
         if let desktopPanel {
+            fitOnScreen(desktopPanel)
             desktopPanel.orderFrontRegardless()
             return
         }
@@ -1937,6 +2350,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
             panel.setFrameUsingName("HPCDesktopPanelV2")
         }
         desktopPanel = panel
+        fitOnScreen(panel)
         panel.orderFrontRegardless()
     }
 }

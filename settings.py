@@ -4,8 +4,9 @@ import json
 import math
 import os
 import re
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 
+from identity import job_number, single_job_id
 from probe import log_rule_error
 from sources import _utc_seconds
 
@@ -148,6 +149,44 @@ def _validate_groups(host, where):
                 raise ConfigError(f"{field}.{key} must contain unique strings")
 
 
+def _validate_retry_links(host, where):
+    scopes, ids = set(), set()
+    for link, field in _records(host.get("retryLinks", []), f"{where}.retryLinks"):
+        if link.keys() != {"unit", "cwd", "failed", "retry"}:
+            raise ConfigError(f"{field} must contain unit, cwd, failed, and retry")
+        unit, cwd = _text(link, "unit", field), _text(link, "cwd", field)
+        if not cwd.startswith("/") or ".." in PurePosixPath(cwd).parts:
+            raise ConfigError(f"{field}.cwd must be an absolute scheduler working directory")
+        scope = (cwd, unit)
+        if scope in scopes:
+            raise ConfigError(f"{field}.unit must be unique within the host and working directory")
+        scopes.add(scope)
+        exact = {}
+        for side, timing in (("failed", "finishedExact"), ("retry", "submittedExact")):
+            attempt, location = link[side], f"{field}.{side}"
+            if not isinstance(attempt, dict) or attempt.keys() - {"id", "name", "submitted", timing}:
+                raise ConfigError(f"{location} must describe one scheduler attempt")
+            identifier = _text(attempt, "id", location)
+            if not single_job_id(identifier, host["scheduler"]):
+                raise ConfigError(f"{location}.id must be a nonarray scheduler job ID")
+            sequence = job_number(identifier)
+            if sequence in ids:
+                raise ConfigError(f"{location}.id must be unique across retryLinks on this host")
+            ids.add(sequence)
+            _text(attempt, "name", location)
+            times = ("submitted", timing) if timing in attempt else ("submitted",)
+            for key in times:
+                value = attempt.get(key)
+                if type(value) is not int or not 0 < value < 1 << 53:
+                    raise ConfigError(f"{location}.{key} must be positive integer Unix seconds")
+            if timing in attempt:
+                if attempt[timing] < attempt["submitted"]:
+                    raise ConfigError(f"{location}.{timing} cannot be before submitted")
+                exact[side] = attempt[timing]
+        if exact and (len(exact) != 2 or exact["failed"] >= exact["retry"]):
+            raise ConfigError(f"{field} requires matching exact times with failure before retry")
+
+
 def _validate_background(value, field, ids, directory=None):
     for task, where in _records(value, field):
         identifier = _text(task, "id", where)
@@ -238,6 +277,7 @@ def load_config(path: Path) -> dict:
             _string_map(rule.get("purposes", {}), f"{field}.purposes")
         _validate_remote_sources(host, where)
         _validate_groups(host, where)
+        _validate_retry_links(host, where)
         _validate_background(host.get("backgroundTasks", []), f"{where}.backgroundTasks", background_ids)
     for summary, where in _records(config.get("summaries", []), "summaries"):
         _text(summary, "name", where)

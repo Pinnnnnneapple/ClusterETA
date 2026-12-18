@@ -1,0 +1,188 @@
+extension AppDelegate {
+    func checkWindows() async {
+        setupMenu()
+        monitor.refresh()
+        while monitor.collecting { await Task.yield() }
+        guard let button = statusItem?.button else {
+            fatalError("The status button does not have an attached display")
+        }
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { continuation.resume() }
+        }
+        button.performClick(nil)
+        await withCheckedContinuation { continuation in
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { continuation.resume() }
+        }
+        precondition(popover.isShown, "Status button did not show popover")
+        guard let window = popover.contentViewController?.view.window,
+              let screen = menuScreen(for: button), let bounds = menuBounds(for: button) else {
+            fatalError("Popover has no AppKit window")
+        }
+        let actual = window.frame
+        let visible = screen.visibleFrame
+        print("status-button frame: \(actual), bounds: \(bounds), screen: \(visible), content: \(popover.contentSize)")
+        precondition(actual.width > 300 && actual.height > 200, "Popover content did not size correctly")
+        precondition(actual.height <= floor(visible.height * 0.8))
+        precondition(actual.height > floor(visible.height * 0.8) - 10, "Dense menu did not exercise height cap")
+        precondition(actual.minY >= visible.minY && actual.maxY <= bounds.maxY)
+        let constrained = CGRect(x: bounds.minX, y: bounds.maxY - 190, width: bounds.width, height: 190)
+        sizeMenu(within: constrained)
+        popover.contentViewController?.view.layoutSubtreeIfNeeded()
+        let clipped = window.frame
+        print("constrained frame: \(clipped), content: \(popover.contentSize)")
+        precondition(clipped.height <= constrained.height)
+        guard let content = popover.contentViewController?.view else { fatalError("Missing popover content") }
+        func scrollingList(_ view: NSView) -> NSScrollView? {
+            if let scroll = view as? NSScrollView { return scroll }
+            return view.subviews.lazy.compactMap(scrollingList).first
+        }
+        guard let scroll = scrollingList(content), let document = scroll.documentView else {
+            fatalError("The job list must scroll when constrained")
+        }
+        precondition(document.frame.height > scroll.contentView.bounds.height)
+        popover.performClose(nil)
+
+        openDashboard()
+        setDesktopVisible(true)
+        guard let dashboard, let desktopPanel else { fatalError("Missing test floating windows") }
+        let displaced = CGPoint(x: visible.maxX + 4000, y: visible.maxY + 4000)
+        dashboard.setFrameOrigin(displaced)
+        desktopPanel.setFrameOrigin(displaced)
+        screenParametersChanged()
+        precondition((dashboard.screen ?? screen).visibleFrame.contains(dashboard.frame))
+        precondition((desktopPanel.screen ?? screen).visibleFrame.contains(desktopPanel.frame))
+        precondition(desktopPanel.isMovableByWindowBackground)
+        dashboard.close()
+        desktopPanel.orderOut(nil)
+        print("PASS actual button popover, content scroll, screen clamping, and panel dragging flag")
+    }
+}
+
+@main struct Checks {
+    @MainActor static func main() {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.accessory)
+        Task {
+            do {
+                try await checkHistory()
+                await AppDelegate().checkWindows()
+                exit(0)
+            } catch {
+                print(error)
+                exit(1)
+            }
+        }
+        app.run()
+    }
+
+    @MainActor static func checkHistory() async throws {
+        let suite = "io.github.hpcmonitor.mac071checks." + UUID().uuidString
+        let defaults = UserDefaults(suiteName: suite)!
+        defer { defaults.removePersistentDomain(forName: suite) }
+        let first = Monitor(isDemo: false, failureDefaults: defaults)
+        first.refresh()
+        while first.collecting { await Task.yield() }
+        guard let raw = first.snapshot else { fatalError("Fixture failed") }
+        let jobs = raw.jobs
+        let child = jobs[1], sibling = jobs[2], verified = jobs[3]
+        precondition(first.attentionCount == 2 && first.sections.first(where: { $0.job.id == "@campaign" })?.alertCount == 2)
+        precondition(!first.canManageFailure(verified) && verified.status == .resolved)
+        first.manageFailure(child, as: .handled)
+        precondition(first.jobs.first(where: { $0.id == child.id })?.status == .handled)
+        precondition(first.attentionCount == 1 && first.sections.first(where: { $0.job.id == "@campaign" })?.alertCount == 1)
+        first.manageFailure(child, as: .removed)
+        precondition(!first.jobs.contains { $0.id == child.id })
+        precondition(first.jobs.contains { $0.id == sibling.id && $0.status == .failed })
+        precondition(first.failureHistory.count == 1 && first.failureHistory[0].disposition == .removed)
+
+        let restart = Monitor(isDemo: false, failureDefaults: defaults)
+        precondition(restart.failureHistory.count == 1)
+        restart.refresh()
+        while restart.collecting { await Task.yield() }
+        precondition(!restart.jobs.contains { $0.id == child.id })
+        let payload = try Data(contentsOf: URL(fileURLWithPath: fixturePath!))
+        let revised = try Monitor.alertSnapshot(payload, jobs: jobs, history: restart.failureHistory)
+        var object = try JSONSerialization.jsonObject(with: revised) as! [String: Any]
+        let marked = object["jobs"] as! [[String: Any]]
+        precondition(marked[1]["locallyHandled"] as? Bool == true && marked[1]["state"] as? String == "failed")
+        precondition(marked[2]["locallyHandled"] == nil && marked[3]["locallyHandled"] == nil)
+
+        let expired = Monitor(isDemo: false, failureDefaults: defaults)
+        object["jobs"] = marked.filter { $0["id"] as? String != child.id }
+        defer { try? payload.write(to: URL(fileURLWithPath: fixturePath!)) }
+        try JSONSerialization.data(withJSONObject: object).write(to: URL(fileURLWithPath: fixturePath!))
+        expired.refresh()
+        while expired.collecting { await Task.yield() }
+        precondition(expired.failureHistory.count == 1 && expired.reportedFailures.contains(sibling.failureIdentity!))
+        precondition(!expired.reportedFailures.contains(child.failureIdentity!))
+        expired.restoreFailure(child.failureIdentity!)
+        precondition(expired.failureHistory.isEmpty && !expired.jobs.contains { $0.id == child.id })
+
+        restart.restoreFailure(child.failureIdentity!)
+        precondition(restart.jobs.contains { $0.id == child.id && $0.status == .failed })
+        precondition(restart.attentionCount == 2 && restart.failureHistory.isEmpty)
+
+        var later = marked
+        later[1].removeValue(forKey: "locallyHandled")
+        later[1]["finished"] = child.finished! + 1
+        object["jobs"] = later
+        let laterData = try JSONSerialization.data(withJSONObject: object)
+        let laterJobs = try JSONDecoder().decode(Snapshot.self, from: laterData).jobs
+        precondition(laterJobs[1].failureIdentity != child.failureIdentity)
+        let unaffected = try Monitor.alertSnapshot(laterData, jobs: laterJobs, history: first.failureHistory)
+        precondition(unaffected == laterData)
+
+        var duplicates = object
+        duplicates["jobs"] = later + [marked[1].filter { $0.key != "locallyHandled" }]
+        let duplicateData = try JSONSerialization.data(withJSONObject: duplicates)
+        let duplicateJobs = try JSONDecoder().decode(Snapshot.self, from: duplicateData).jobs
+        let unmarked = try Monitor.alertSnapshot(duplicateData, jobs: duplicateJobs, history: first.failureHistory)
+        precondition(unmarked == duplicateData)
+        try duplicateData.write(to: URL(fileURLWithPath: fixturePath!))
+        first.refresh()
+        while first.collecting { await Task.yield() }
+        precondition(first.jobs.count { $0.id == child.id && $0.status == .failed } == 2)
+        precondition(!first.canManageFailure(child))
+        first.manageFailure(child, as: .handled)
+        precondition(first.failureHistory[0].disposition == .removed)
+        try payload.write(to: URL(fileURLWithPath: fixturePath!))
+
+        var stale = later
+        stale[1] = marked[1].filter { $0.key != "locallyHandled" }
+        stale[1]["state"] = "stale"
+        object["jobs"] = stale
+        try JSONSerialization.data(withJSONObject: object).write(to: URL(fileURLWithPath: fixturePath!))
+        first.refresh()
+        while first.collecting { await Task.yield() }
+        precondition(first.jobs.contains { $0.id == child.id && $0.status == .stale && $0.requiresAttention })
+        precondition(child.markedStale().acceptsStoredFailureAction)
+        stale[1]["_staleFailure"] = true
+        object["jobs"] = stale
+        try JSONSerialization.data(withJSONObject: object).write(to: URL(fileURLWithPath: fixturePath!))
+        first.refresh()
+        while first.collecting { await Task.yield() }
+        precondition(!first.jobs.contains { $0.id == child.id })
+
+        var running = marked
+        running[1].removeValue(forKey: "locallyHandled")
+        running[1]["state"] = "running"
+        running[1].removeValue(forKey: "finished")
+        running[2]["state"] = "running"
+        running[2].removeValue(forKey: "finished")
+        let earlier = child.finished! - 1
+        object["jobs"] = running
+        object["updated"] = earlier
+        let baselineData = try JSONSerialization.data(withJSONObject: object)
+        let runningJobs = try JSONDecoder().decode(Snapshot.self, from: baselineData).jobs
+        precondition(!runningJobs[1].markedStale().acceptsStoredFailureAction)
+        let (baseline, firstNotices) = try await JobAlerts.observe(
+            snapshot: baselineData, previous: Data("{}".utf8), events: AlertEvent.defaults, zh: false
+        )
+        precondition(firstNotices.isEmpty)
+        let (_, pending) = try await JobAlerts.observe(
+            snapshot: revised, previous: baseline, events: AlertEvent.defaults, zh: false
+        )
+        precondition(pending.count == 1 && pending[0].body == "Failed")
+        print("PASS per-attempt persistence, group count and sibling isolation, restore, raw failure and alert handoff")
+    }
+}

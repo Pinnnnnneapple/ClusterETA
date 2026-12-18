@@ -106,9 +106,9 @@ jobs:
           cd release
           sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
           cat > notes.txt <<'NOTES'
-          Desktop totals reflect individual jobs, including controllers. Each group has a ×N badge showing its visible running members. Remaining-time estimates show their source and observed range when available. Timed cycles and verified WRF generations can use comparable past intervals. Enable Bark in notification settings for optional iPhone alerts. The source also includes a one-shot local scheduler sender for cron.
+          Right-click a failed job to mark it handled or remove it from the list. Restore it from local history. Confirmed retries clear the original warning, including explicitly linked renamed jobs. The Mac menu scrolls on small displays. Desktop windows stay within the available screen area.
 
-          桌面统计计入每个实际作业，包括控制作业。作业组用 ×N 显示当前可见的运行中作业数。剩余时间会显示估算来源，有足够证据时也会显示范围。轮次任务和 WRF 分代实验可以用可比的历史耗时估算。在通知设置中启用 Bark，即可在 iPhone 接收可选提醒。源码还提供可由 cron 定时调用的集群本地推送脚本。
+          右键点击失败作业可标记为已处理或从列表移除，也可以从本机历史记录恢复。已确认的补跑会解除原告警，支持明确关联改名作业。Mac 菜单小窗支持滚动，桌面窗口会根据屏幕可用范围调整位置。
 
           macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
           Windows 10/11 x64. SSH access to your cluster is required for live monitoring.

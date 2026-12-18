@@ -7,10 +7,11 @@ import os
 import sys
 import tempfile
 import time
-from collections import deque
+from collections import Counter, deque
+from datetime import datetime
 from pathlib import Path
 
-from PySide6.QtCore import QDir, QEvent, QLocale, QLockFile, QObject, QPoint, QSettings, QThread, QTimer, Qt, Signal
+from PySide6.QtCore import QDir, QEvent, QLocale, QLockFile, QObject, QPoint, QSettings, QSize, QThread, QTimer, Qt, Signal
 from PySide6.QtWidgets import (
     QApplication, QCheckBox, QComboBox, QDialog, QDialogButtonBox, QFormLayout, QGridLayout, QGroupBox, QHBoxLayout, QLineEdit,
     QMenu, QMessageBox, QPushButton, QSpinBox, QSystemTrayIcon, QVBoxLayout,
@@ -22,7 +23,7 @@ import settings
 from demo import demo_snapshot
 from win_views import (
     APP_NAME, Details, FloatWindow, apply_theme, current_snapshot,
-    label, make_icon, parse_snapshot, stale_snapshot, tr,
+    job_key, label, make_icon, number, parse_snapshot, stale_snapshot, tr,
 )
 
 
@@ -31,6 +32,32 @@ DEFAULT_PREFS = {"language": "system", "theme": "system", "refresh": 10, "float"
                  "bark": False, "alert_events": ",".join(event for event in alerts.EVENTS if event in alerts.DEFAULT_EVENTS)}
 BARK_TARGET = "ClusterETA/Bark"
 ERROR_NOT_FOUND = 1168
+FAILURE_STATUSES = {"handled", "removed"}
+
+
+def failure_keys(jobs):
+    counts = Counter(map(job_key, jobs))
+    keys = {}
+    for job in jobs:
+        host, identifier = identity = job_key(job)
+        failed = job["state"] == "failed" or (job["state"] == "stale" and job.get("_staleFailure") is True)
+        if counts[identity] != 1 or not host or not identifier or not job["name"] or job.get("resolvedBy") or not failed:
+            continue
+        submitted, finished = (number(job.get(field)) for field in ("submitted", "finished"))
+        attempt, start = (job.get(field) if isinstance(job.get(field), str) else ""
+                          for field in ("attempt", "start_hint"))
+        if not (submitted or finished or attempt or start):
+            continue
+        # Include terminal evidence when present so a requeued job may fail again under the same ID.
+        signature = (host, identifier, job["name"], submitted, attempt, start, finished)
+        if identifier.startswith("@"):
+            stamp = number(job.get("stamp"))
+            if identifier.startswith(("@array:", "@group:")) or not attempt.strip() or stamp is None or stamp <= 0:
+                continue
+            generation = job.get("generation")
+            signature += (generation if type(generation) is int else None, stamp)
+        keys[identity] = hashlib.sha256(json.dumps(signature).encode("ascii")).hexdigest()
+    return keys
 
 
 class BarkCredential:
@@ -117,6 +144,7 @@ class Preferences:
         self.storage = QSettings(str(directory / "windows-ui.ini"), QSettings.Format.IniFormat) if directory else None
         self.values = DEFAULT_PREFS.copy()
         self.position = None
+        self.failure_history = {}
         if self.storage is not None:
             for key, default in self.values.items():
                 try:
@@ -126,6 +154,16 @@ class Preferences:
             position = self.storage.value("position")
             if isinstance(position, QPoint):
                 self.position = position
+            try:
+                history = json.loads(self.storage.value("failure_history", "{}", type=str))
+            except (ValueError, TypeError, RecursionError):
+                history = {}
+            if isinstance(history, dict):
+                self.failure_history = {key: row for key, row in history.items()
+                                        if len(key) == 64 and isinstance(row, dict)
+                                        and isinstance(row.get("status"), str) and row["status"] in FAILURE_STATUSES
+                                        and all(isinstance(row.get(field), str)
+                                                for field in ("host", "id", "name", "time"))}
         self.values["refresh"] = min(60, max(1, self.values["refresh"]))
 
     def get(self, key):
@@ -146,6 +184,21 @@ class Preferences:
     def alert_events(self):
         selected = self.get("alert_events").split(",")
         return [event for event in alerts.EVENTS if event in selected]
+
+    def record_failure(self, key, status, job=None):
+        history = self.failure_history.copy()
+        history.pop(key, None)
+        if status != "restore":
+            history[key] = {field: job[field] for field in ("host", "id", "name")}
+            history[key].update(status=status, time=datetime.now().astimezone().isoformat(timespec="seconds"))
+        if self.storage is not None:
+            self.storage.setValue("failure_history", json.dumps(history))
+            self.storage.sync()
+            if self.storage.status() != QSettings.Status.NoError:
+                self.storage.setValue("failure_history", json.dumps(self.failure_history))
+                return False
+        self.failure_history = history
+        return True
 
 
 class PreferencesDialog(QDialog):
@@ -398,8 +451,10 @@ class Monitor(QObject):
         self.details.setup_requested.connect(self.configure)
         self.details.preferences_requested.connect(self.edit_preferences)
         self.details.float_requested.connect(self.toggle_float)
+        self.details.disposition_requested.connect(self.change_failure)
         self.floating.details_requested.connect(self.open_details)
         self.floating.hide_requested.connect(self.toggle_float)
+        self.floating.move_requested.connect(self.place_float)
         self.floating.position_changed.connect(self.save_position)
         if tray_enabled and QSystemTrayIcon.isSystemTrayAvailable():
             self.install_tray()
@@ -408,6 +463,14 @@ class Monitor(QObject):
         self.clock = QTimer(self)
         self.clock.setInterval(30_000)
         self.clock.timeout.connect(self.render)
+        self.screen_layout_timer = QTimer(self)
+        self.screen_layout_timer.setSingleShot(True)
+        self.screen_layout_timer.timeout.connect(self.fit_windows)
+        for screen in self.app.screens():
+            self.watch_screen(screen)
+        self.app.screenAdded.connect(self.watch_screen)
+        self.app.screenRemoved.connect(self.schedule_window_fit)
+        self.app.primaryScreenChanged.connect(self.schedule_window_fit)
         self.app.styleHints().colorSchemeChanged.connect(self.apply_preferences)
         self.apply_preferences()
 
@@ -575,7 +638,8 @@ class Monitor(QObject):
                 not 0 <= time.time() - snapshot["updated"] <= alerts.MAX_SNAPSHOT_AGE):
             return
         try:
-            result = alerts.handle({"op": "observe", "snapshot": snapshot, "previous": self.observed_alerts,
+            result = alerts.handle({"op": "observe", "snapshot": self.with_failure_history(snapshot, for_alerts=True),
+                                    "previous": self.observed_alerts,
                                     "events": self.preferences.alert_events(), "zh": self.zh})
             self.observed_alerts = result["previous"]
             notices = result["notices"]
@@ -627,6 +691,7 @@ class Monitor(QObject):
 
     def open_details(self):
         self.details.showNormal()
+        self.fit_details()
         self.details.raise_()
         self.details.activateWindow()
 
@@ -637,29 +702,113 @@ class Monitor(QObject):
         self.render()
 
     def show_float(self, visible):
-        if visible and not self.float_placed:
+        if visible:
             self.floating.adjustSize()
-            self.place_float(self.preferences.position)
+            self.place_float(self.floating.pos() if self.float_placed else self.preferences.position)
             self.float_placed = True
         self.floating.setVisible(visible)
 
-    def place_float(self, position):
+    def watch_screen(self, screen):
+        screen.availableGeometryChanged.connect(self.schedule_window_fit)
+        screen.geometryChanged.connect(self.schedule_window_fit)
+        screen.logicalDotsPerInchChanged.connect(self.schedule_window_fit)
+        self.schedule_window_fit()
+
+    def schedule_window_fit(self, *_):
+        self.screen_layout_timer.start(0)
+
+    def work_area(self, frame, anchor=None):
+        if anchor is not None:
+            screen = self.app.screenAt(anchor)
+            if screen is not None:
+                return screen.availableGeometry(), True
+        if frame is not None:
+            screens = [(frame.intersected(screen.geometry()), screen) for screen in self.app.screens()]
+            if screens:
+                overlap, screen = max(screens, key=lambda item: item[0].width() * item[0].height())
+                if not overlap.isEmpty():
+                    return screen.availableGeometry(), True
         primary = self.app.primaryScreen()
-        if primary is None:
+        return (primary.availableGeometry() if primary is not None else None), False
+
+    @staticmethod
+    def bounded_position(position, size, area):
+        return QPoint(max(area.left(), min(position.x(), area.right() - size.width() + 1)),
+                      max(area.top(), min(position.y(), area.bottom() - size.height() + 1)))
+
+    def place_float(self, position, anchor=None):
+        frame = self.floating.frameGeometry() if position is not None else None
+        if frame is not None:
+            frame.moveTopLeft(position)
+        area, matched = self.work_area(frame, anchor)
+        if anchor is not None and not matched:
+            area, matched = self.work_area(self.floating.frameGeometry())
+        if area is None:
             return
-        screen = self.app.screenAt(position + QPoint(15, 15)) if position is not None else primary
-        area = (screen or primary).availableGeometry()
+        self.floating.fit_width(area.width())
         width, height = self.floating.width(), self.floating.height()
-        if position is None or screen is None:
+        if not matched:
             position = QPoint(area.right() - width - 20, area.top() + 30)
-        self.floating.move(max(area.left(), min(position.x(), area.right() - width + 1)),
-                           max(area.top(), min(position.y(), area.bottom() - height + 1)))
+        self.floating.move(self.bounded_position(position, QSize(width, height), area))
+
+    def fit_details(self):
+        if not self.details.isVisible() or self.details.isMaximized() or self.details.isMinimized():
+            return
+        frame = self.details.frameGeometry()
+        area, matched = self.work_area(frame)
+        if area is None:
+            return
+        margins = frame.size() - self.details.size()
+        available = (area.size() - margins).expandedTo(QSize(1, 1))
+        self.details.setMinimumSize(QSize(680, 500).boundedTo(available))
+        self.details.resize(self.details.size().boundedTo(available))
+        frame = self.details.frameGeometry()
+        position = frame.topLeft() if matched else area.center() - QPoint(frame.width() // 2, frame.height() // 2)
+        self.details.move(self.bounded_position(position, frame.size(), area))
+
+    def fit_windows(self):
+        if self.floating.isVisible():
+            self.floating.adjustSize()
+            self.place_float(self.floating.pos())
+        self.fit_details()
 
     def save_position(self, position):
         self.place_float(position)
         self.preferences.move(self.floating.pos())
 
+    def change_failure(self, key, status):
+        job = None
+        if status in FAILURE_STATUSES and self.snapshot is not None:
+            keys = failure_keys(self.snapshot["jobs"])
+            job = next((row for row in self.snapshot["jobs"] if keys.get(job_key(row)) == key), None)
+            if job is None:
+                return
+        elif status != "restore" or key not in self.preferences.failure_history:
+            return
+        if not self.preferences.record_failure(key, status, job):
+            QMessageBox.warning(self.details, APP_NAME, tr(self.zh, "无法保存失败处理记录。", "Could not save failure history."))
+        self.render()
+
+    def with_failure_history(self, snapshot, *, for_alerts=False):
+        if snapshot is None:
+            return None
+        keys = failure_keys(snapshot["jobs"])
+        jobs = []
+        for job in snapshot["jobs"]:
+            key = keys.get(job_key(job))
+            if key is None:
+                jobs.append(job)
+                continue
+            history = self.preferences.failure_history.get(key)
+            if for_alerts:
+                jobs.append(dict(job, locallyHandled=True) if history and job["state"] == "failed" else job)
+            elif history is None or history["status"] != "removed":
+                jobs.append(dict(job, _failureKey=key, locallyHandled=history is not None))
+        return dict(snapshot, jobs=jobs)
+
     def eventFilter(self, watched, event):
+        if watched is self.details and event.type() == QEvent.Type.WindowStateChange:
+            self.schedule_window_fit()
         if watched is self.details and event.type() == QEvent.Type.Close and self.tray is None:
             if self.setup_open:
                 event.ignore()
@@ -696,11 +845,15 @@ class Monitor(QObject):
 
     def render(self):
         now = time.time()
-        snapshot = current_snapshot(self.snapshot, now)
+        snapshot = current_snapshot(self.with_failure_history(self.snapshot), now)
         zh, error, busy = self.zh, self.error_text(), self.worker is not None
         self.details.render(snapshot, zh, self.dark, busy, error, self.floating.isVisible(), now)
+        self.details.show_history(self.preferences.failure_history, zh)
         self.details.setup_button.setEnabled(not busy and not self.closing and self.directory is not None)
         self.floating.render(snapshot, zh, busy, error, now)
+        if self.floating.isVisible():
+            self.floating.adjustSize()
+            self.place_float(self.floating.pos())
         if self.tray is not None:
             words = {"details": ("作业详情", "Job details"), "refresh": ("立即刷新", "Refresh now"),
                      "preferences": ("偏好设置", "Preferences"), "setup": ("集群设置", "Cluster setup"),
@@ -712,7 +865,7 @@ class Monitor(QObject):
                 action.setText(tr(zh, *words[key]))
             self.menu_actions["refresh"].setEnabled(not busy and not self.closing)
             self.menu_actions["setup"].setEnabled(not busy and not self.closing and self.directory is not None)
-            self.tray.setToolTip(APP_NAME + " · " + self.floating.summary.text())
+            self.tray.setToolTip(APP_NAME + " · " + self.floating.summary.property("fullText"))
 
 
 def _report_smoke_exception(stage):

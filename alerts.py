@@ -105,7 +105,10 @@ def _label(value):
 
 def _notice(entries, parent, grouped, zh):
     counts = Counter(event for _, events in entries for event in events)
-    summary = " · ".join(LABELS[event][0 if zh else 1] +
+    labels = LABELS
+    if any("resolved" in events and job.get("state") == "failed" for job, events in entries):
+        labels = dict(LABELS, resolved=("补跑已完成", "Retry completed"))
+    summary = " · ".join(labels[event][0 if zh else 1] +
                          (f" ×{counts[event]}" if counts[event] > 1 else "")
                          for event in EVENTS if counts[event])
     def label_of(job):
@@ -165,6 +168,16 @@ def _observe(request):
                                      and _text(job.get("resolvedBy")) and _text(original)) else None)
         start = job.get("start_hint")
         start = _token(start) if _text(start) else None
+        # A requeued scheduler job can retain its ID and submission timestamp.
+        # Only fresh terminal evidence or an observed restart opens a new attempt.
+        finish = job.get("finished")
+        if (old and sig and old.get("signature") == sig and not identifier.startswith(("@", "bg-"))
+                and isinstance(old.get("events"), list) and "failed" in old["events"]
+                and (state in ("queued", "running") or
+                     (state == "failed" and _number(finish) and _number(old.get("finish"))
+                      and max(old["finish"], old["seen"]) < finish <= updated + 60
+                      and updated - old["seen"] <= ACCOUNTING_GRACE))):
+            old = dict(old, events=[], start=start, present=True)
         if (not old or not sig or (old.get("signature") != sig and (not link or old.get("signature") != link))
                 or (start and old.get("start") and old["start"] != start)
                 or not isinstance(old.get("events"), list)):
@@ -186,11 +199,28 @@ def _observe(request):
         seen = {event for event in old["events"] if event in EVENTS} if old else set()
         rows[key] = {"signature": sig, "seen": updated, "events": sorted(events | seen), "parent": parent,
                      "start": start or (old or {}).get("start"), "present": True}
+        if state == "failed" and _number(finish):
+            rows[key]["finish"] = finish
+            rows[key]["failureStart"] = start
+            # A terminal minute is rounded up. A transient active sample
+            # followed by the very same terminal record is not a new failure.
+            if old and finish == old.get("finish") and start == old.get("failureStart"):
+                seen.add("failed")
+        elif old and state in ("queued", "running", "paused", "stalled") and _number(old.get("finish")):
+            rows[key]["finish"] = old["finish"]
+            rows[key]["failureStart"] = old.get("failureStart")
         pending = (events & active) - seen if old else set()
+        # Keep recording transitions even for a locally dismissed attempt so
+        # restoring it will not replay the warning. Never mute its siblings.
+        if state == "failed" and job.get("locallyHandled") is True:
+            pending.clear()
         if pending and not old.get("present", True):
             # A scheduler can briefly omit a job before its accounting row appears.
             finished = job.get("finished")
-            if (start and old.get("start") == start and not seen & {"completed", "failed", "resolved"}
+            if ("failed" in seen and "resolved" in pending and state == "failed"
+                    and updated - old["seen"] <= ACCOUNTING_GRACE):
+                pending &= {"resolved"}
+            elif (start and old.get("start") == start and not seen & {"completed", "failed", "resolved"}
                     and updated - old["seen"] <= ACCOUNTING_GRACE
                     and _number(finished) and old["seen"] < finished <= updated):
                 pending &= {"completed", "failed"}

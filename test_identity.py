@@ -1,9 +1,14 @@
 import json
 import unittest
 from copy import deepcopy
+from datetime import datetime
+from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from collect import snapshot
 from identity import identify
+from probe import _lsf_jobs
+from settings import ConfigError, load_config
 
 HOST = dict(name="lab", target="login", scheduler="lsf",
             projects=[dict(prefix="sim", project="区域模拟"),
@@ -16,6 +21,26 @@ def pair():
                finished=159, cwd="/lab/work/model", commandKey="key")
     return [row, dict(row, id="12", name="sim_x_check", state="completed",
                       submitted=160, finished=219)]
+
+
+def explicit_pair():
+    rows = _lsf_jobs(
+        "11|-|EXIT|Dec 15 09:30 2024|Dec 15 09:32 2024|42|8|/lab/work/model|"
+        "sim_x_gate|Dec 15 09:36 2024|worker --threads 8\n"
+        "12|-|DONE|Dec 15 09:36 2024|Dec 15 09:37 2024|42|1|/lab/work/model|"
+        "sim_x_check|Dec 15 09:39 2024|worker --threads 1", extended=True)
+    for row in rows:
+        row["host"] = HOST["name"]
+    minute = rows[1]["submitted"]
+    host = dict(HOST, retryLinks=[{
+        "unit": "gate-batch-a",
+        "cwd": rows[0]["cwd"],
+        "failed": dict(id="11", name="sim_x_gate", submitted=rows[0]["submitted"],
+                       finishedExact=minute + 16),
+        "retry": dict(id="12", name="sim_x_check", submitted=minute,
+                      submittedExact=minute + 34),
+    }])
+    return rows, host, int(datetime(2024, 12, 15, 10).timestamp())
 
 
 class IdentityTests(unittest.TestCase):
@@ -110,3 +135,144 @@ class IdentityTests(unittest.TestCase):
         a = pair()[0]
         identify([a],HOST,cache,250+31*86400)
         self.assertNotIn("resolvedBy",a)
+
+
+class ExplicitRetryTests(unittest.TestCase):
+    def test_attested_same_minute_renamed_retry_with_changed_command(self):
+        rows, host, now = explicit_pair()
+        self.assertNotEqual(rows[0]["commandKey"], rows[1]["commandKey"])
+        self.assertGreater(rows[0]["finished"], rows[1]["submitted"])
+        identify(rows, HOST, {}, now)
+        self.assertNotIn("resolvedBy", rows[0])
+
+        rows, host, now = explicit_pair()
+        cache = {}
+        identify(rows, host, cache, now)
+        self.assertEqual((rows[0]["state"], rows[0]["resolvedBy"], rows[1]["retryOf"]),
+                         ("failed", "12", "11"))
+        for private in ("/lab/work/model", "gate-batch-a", "commandKey", "_finish_lower", "_submit_upper"):
+            self.assertNotIn(private, json.dumps([rows, cache]))
+
+    def test_missing_or_conflicting_time_proof_preserves_failure(self):
+        def no_exact(link, rows):
+            del link["failed"]["finishedExact"], link["retry"]["submittedExact"]
+
+        def exact_overlap(link, rows):
+            del rows[0]["_finish_lower"], rows[1]["_submit_upper"]
+            rows[0]["finished"] -= 21
+
+        def wrong_exact_minute(link, rows):
+            link["retry"]["submittedExact"] += 60
+
+        def exact_out_of_order(link, rows):
+            link["failed"]["finishedExact"] += 19
+
+        for mutate in (no_exact, exact_overlap, wrong_exact_minute, exact_out_of_order):
+            with self.subTest(mutate=mutate.__name__):
+                rows, host, now = explicit_pair()
+                mutate(host["retryLinks"][0], rows)
+                identify(rows, host, {}, now)
+                self.assertNotIn("resolvedBy", rows[0])
+
+    def test_attestation_cannot_contradict_start(self):
+        for index in (0, 1):
+            rows, host, now = explicit_pair()
+            rows[index]["start_hint"] = str(rows[1]["submitted"] + 24)
+            rows[index].pop("_start_upper", None)
+            identify(rows, host, {}, now)
+            self.assertNotIn("resolvedBy", rows[0])
+
+    def test_attempt_must_be_unique_and_match_the_scheduler(self):
+        for change in (dict(id="12[2]"), dict(id="12@another"), dict(name="wrong"), dict(submitted=30),
+                       dict(cwd="/elsewhere"), dict(state="stale"), dict(state="running"),
+                       dict(state="failed"), dict(finished=None), dict(host="other")):
+            with self.subTest(change=change):
+                rows, host, now = explicit_pair()
+                rows[1].update(change)
+                identify(rows, host, {}, now)
+                self.assertNotIn("resolvedBy", rows[0])
+        for competing_id in ("12", "0012", "12[2]", "13"):
+            with self.subTest(competing_id=competing_id):
+                rows, host, now = explicit_pair()
+                rows.append(dict(rows[1], id=competing_id))
+                identify(rows, host, {}, now)
+                self.assertNotIn("resolvedBy", rows[0])
+
+    def test_retention_requires_same_original_and_configuration(self):
+        rows, host, now = explicit_pair()
+        cache = {}
+        identify(rows, host, cache, now)
+        current = explicit_pair()[0][0]
+        identify([current], host, deepcopy(cache), now + 1)
+        self.assertEqual(current["resolvedBy"], "12")
+        for change in (dict(commandKey="changed"), dict(cwd="/elsewhere"), dict(finished=now)):
+            with self.subTest(change=change):
+                current = dict(explicit_pair()[0][0], **change)
+                identify([current], host, deepcopy(cache), now + 1)
+                self.assertNotIn("resolvedBy", current)
+        current = explicit_pair()[0][0]
+        changed_host = deepcopy(host)
+        changed_host["retryLinks"][0]["unit"] = "another"
+        identify([current], changed_host, deepcopy(cache), now + 1)
+        self.assertNotIn("resolvedBy", current)
+        current = explicit_pair()[0][0]
+        identify([current], host, cache, now + 31 * 86400)
+        self.assertNotIn("resolvedBy", current)
+
+    def test_reused_retry_id_invalidates_retained_proof(self):
+        rows, host, now = explicit_pair()
+        cache = {}
+        identify(rows, host, cache, now)
+        rows = explicit_pair()[0]
+        rows[1].update(name="another-batch", submitted=now - 20)
+        identify(rows, host, cache, now)
+        self.assertNotIn("resolvedBy", rows[0])
+        current = explicit_pair()[0][0]
+        identify([current], host, cache, now + 1)
+        self.assertNotIn("resolvedBy", current)
+
+    def test_stale_rows_lose_removed_explicit_links(self):
+        rows, host, _ = explicit_pair()
+        cache = {}
+        first = snapshot(dict(hosts=[host]), cache, lambda _: rows)
+        self.assertEqual(first["jobs"][0]["resolvedBy"], "12")
+
+        def disconnected(_):
+            raise RuntimeError("SSH")
+
+        stale = snapshot(dict(hosts=[host]), cache, disconnected)
+        self.assertEqual(stale["jobs"][0]["resolvedBy"], "12")
+        removed = snapshot(dict(hosts=[HOST]), cache, disconnected)
+        self.assertEqual(removed["jobs"][0]["state"], "stale")
+        self.assertNotIn("resolvedBy", removed["jobs"][0])
+        self.assertTrue(removed["jobs"][0]["_staleFailure"])
+        self.assertNotIn("_staleFailure", removed["jobs"][1])
+        self.assertNotIn("retryOf", removed["jobs"][1])
+
+    def test_config_rejects_colliding_work_units_ids_and_invalid_times(self):
+        _, host, _ = explicit_pair()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+
+            def read(candidate):
+                path.write_text(json.dumps(dict(hosts=[candidate])), encoding="utf-8")
+                return load_config(path)
+
+            self.assertEqual(read(host)["hosts"][0]["retryLinks"], host["retryLinks"])
+            original = host["retryLinks"][0]
+            other = deepcopy(original)
+            other["failed"]["id"], other["retry"]["id"] = "13", "14"
+            with self.assertRaisesRegex(ConfigError, "unit must be unique"):
+                read(dict(host, retryLinks=[original, other]))
+            other["unit"], other["failed"]["id"] = "gate-batch-b", "011@cluster"
+            with self.assertRaisesRegex(ConfigError, "id must be unique"):
+                read(dict(host, retryLinks=[original, other]))
+            for change, message in (({"id": "12[1]"}, "nonarray"), ({"submitted": True}, "Unix seconds")):
+                invalid = deepcopy(host)
+                invalid["retryLinks"][0]["retry"].update(change)
+                with self.assertRaisesRegex(ConfigError, message):
+                    read(invalid)
+            invalid = deepcopy(host)
+            del invalid["retryLinks"][0]["retry"]["submittedExact"]
+            with self.assertRaisesRegex(ConfigError, "matching exact times"):
+                read(invalid)
