@@ -161,6 +161,8 @@ struct Job: Codable {
     let purpose: String?
     private(set) var resolvedBy: String?
     let retryOf: String?
+    let recoveringBy: String?
+    let recoveringFrom: String?
     let parentId: String?
     let role: String?
     let unitIndex: Int?
@@ -179,10 +181,12 @@ struct Job: Codable {
     let stamp: Double?
     private(set) var staleFailure: Bool?
     private(set) var localDisposition: FailureDisposition? = nil
+    private(set) var isRunningRetry = false
 
     private enum CodingKeys: String, CodingKey {
         case host, id, name, state, progress, eta, etaSource, etaReason, eta_spread, elapsed, note
-        case group, project, purpose, resolvedBy, retryOf, parentId, role, unitIndex, progressBasis
+        case group, project, purpose, resolvedBy, retryOf, recoveringBy, recoveringFrom
+        case parentId, role, unitIndex, progressBasis
         case generation, generations, generationSize, generationDone, accepted, done, total
         case submitted, attempt, start_hint, finished, stamp
         case staleFailure = "_staleFailure"
@@ -195,6 +199,14 @@ struct Job: Codable {
         if reported == .failed && resolvedBy?.isEmpty == false { return .resolved }
         if localDisposition == .handled { return .handled }
         return reported
+    }
+    var stateLabel: String { isRunningRetry ? tr("已恢复运行", "Running again") : status.label }
+    var stateColor: Color { isRunningRetry ? .yellow : status.color }
+    var resolutionLabel: String {
+        if state == "resolved", id.hasPrefix("bg-"), resolvedBy?.hasPrefix("bg-") == true {
+            return tr("验收任务", "Verified by")
+        }
+        return tr("成功补跑", "Resolved by retry")
     }
     var failureIdentity: FailureIdentity? {
         guard !host.isEmpty, !id.isEmpty, !name.isEmpty else { return nil }
@@ -219,6 +231,11 @@ struct Job: Codable {
     func applying(_ disposition: FailureDisposition) -> Self {
         var job = self
         job.localDisposition = disposition
+        return job
+    }
+    func markingRunningRetry() -> Self {
+        var job = self
+        job.isRunningRetry = true
         return job
     }
     var isResolvedFailure: Bool {
@@ -350,6 +367,7 @@ struct Job: Codable {
         var job = self
         job.staleFailure = acceptsStoredFailureAction
         job.state = "stale"
+        job.isRunningRetry = false
         job.eta = nil
         job.etaSource = nil
         job.etaReason = "stale"
@@ -369,6 +387,7 @@ struct JobSection: Identifiable {
     var id: [String] { job.key }
     var workers: [Job] { children.filter { $0.role == "worker" } }
     var controllers: [Job] { children.filter(\.isController) }
+    var runningRetries: [Job] { children.filter(\.isRunningRetry) }
     var alertCount: Int { children.count { $0.requiresAttention } }
     var runningCount: Int { children.count { !$0.isSummary && $0.status == .running } }
     var runningBreakdown: String? {
@@ -649,8 +668,13 @@ enum Collector {
 @MainActor
 final class Monitor: ObservableObject {
     static let failureHistoryKey = "HPCFailureHistory"
+    private static let recoveryFreshness: TimeInterval = 30 * 60
     @Published private(set) var snapshot: Snapshot? {
-        didSet { uniqueJobKeys = Job.uniqueKeys(in: snapshot?.jobs ?? []) }
+        didSet {
+            let jobs = snapshot?.jobs ?? []
+            uniqueJobKeys = Job.uniqueKeys(in: jobs)
+            updateRecoveries()
+        }
     }
     @Published private(set) var collecting = false
     @Published private(set) var refreshError: String?
@@ -661,6 +685,8 @@ final class Monitor: ObservableObject {
 
     private var observedAlerts = Data("{}".utf8)
     private var uniqueJobKeys: Set<[String]> = []
+    private var recoveries: [[String]: [String]] = [:]
+    private var recoveryExpiryTimer: Timer?
     private var failureHistoryRevision = 0
     private let failureDefaults: UserDefaults?
     let isDemo: Bool
@@ -702,10 +728,78 @@ final class Monitor: ObservableObject {
     }
     var updateDate: Date? { snapshot.map { Date(timeIntervalSince1970: $0.updated) } }
 
+    private static func recoveryIsFresh(_ updated: TimeInterval) -> Bool {
+        let age = Date().timeIntervalSince1970 - updated
+        return age >= 0 && age < recoveryFreshness
+    }
+
+    private func updateRecoveries() {
+        recoveryExpiryTimer?.invalidate()
+        recoveryExpiryTimer = nil
+        guard let snapshot, Self.recoveryIsFresh(snapshot.updated) else {
+            recoveries = [:]
+            return
+        }
+        recoveries = Self.activeRecoveries(in: snapshot.jobs, uniqueKeys: uniqueJobKeys)
+        guard !recoveries.isEmpty else { return }
+        let expiration = Date(timeIntervalSince1970: snapshot.updated + Self.recoveryFreshness)
+        let timer = Timer(fire: expiration, interval: 0, repeats: false) { [weak self] _ in
+            MainActor.assumeIsolated {
+                guard let self else { return }
+                self.objectWillChange.send()
+                self.recoveries = [:]
+                self.recoveryExpiryTimer = nil
+                self.didChange?()
+            }
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        recoveryExpiryTimer = timer
+    }
+
+    private var freshRecoveries: [[String]: [String]] {
+        guard !recoveries.isEmpty, let snapshot, Self.recoveryIsFresh(snapshot.updated) else { return [:] }
+        return recoveries
+    }
+
+    // Confirm both sides of the retry link. An earlier failure in the same
+    // chain can also point to the current run through its immediate successor.
+    private static func activeRecoveries(in jobs: [Job], uniqueKeys: Set<[String]>) -> [[String]: [String]] {
+        let failures = Dictionary(uniqueKeysWithValues: jobs.filter {
+            $0.acceptsFailureAction && $0.recoveringBy?.isEmpty == false && uniqueKeys.contains($0.key)
+        }.map { ($0.key, $0) })
+        var links: [[String]: [String]] = [:]
+        for job in jobs where job.status == .running && uniqueKeys.contains(job.key) {
+            guard job.etaReason != "stale_progress", job.etaReason != "invalid_progress",
+                  let previous = job.recoveringFrom, !previous.isEmpty, previous == job.retryOf else { continue }
+            var next: String? = previous
+            var chain: Set<[String]> = []
+            while let id = next, let failure = failures[[job.host, id]], failure.recoveringBy == job.id {
+                guard chain.insert(failure.key).inserted else {
+                    chain.removeAll()
+                    break
+                }
+                next = failure.retryOf
+            }
+            for key in chain { links[key] = job.key }
+        }
+        return links
+    }
+
+    func isRecoveringFailure(_ key: [String]) -> Bool { freshRecoveries[key] != nil }
+
+    var recoveringFailures: [Job] {
+        let links = freshRecoveries
+        return snapshot?.jobs.filter { links[$0.key] != nil } ?? []
+    }
+
     private var displayedJobs: [Job] {
         let dispositions = Dictionary(failureHistory.map { ($0.id, $0.disposition) },
                                       uniquingKeysWith: { first, _ in first })
+        let links = freshRecoveries
+        let runningRetryKeys = Set(links.values)
         return snapshot?.jobs.compactMap { job in
+            if links[job.key] != nil { return nil }
+            if runningRetryKeys.contains(job.key) { return job.markingRunningRetry() }
             guard uniqueJobKeys.contains(job.key), job.acceptsStoredFailureAction, let id = job.failureIdentity,
                   let disposition = dispositions[id] else { return job }
             return disposition == .removed ? nil : job.applying(disposition)
@@ -743,6 +837,7 @@ final class Monitor: ObservableObject {
 
     func canManageFailure(_ job: Job) -> Bool {
         job.acceptsFailureAction && job.failureIdentity != nil && uniqueJobKeys.contains(job.key)
+            && !isRecoveringFailure(job.key)
     }
 
     var reportedFailures: Set<FailureIdentity> {
@@ -891,18 +986,18 @@ struct Mark: View {
 }
 
 struct StatePill: View {
-    let state: JobState
+    let job: Job
 
     var body: some View {
         HStack(spacing: 5) {
-            Circle().fill(state.color).frame(width: 5, height: 5)
+            Circle().fill(job.stateColor).frame(width: 5, height: 5)
                 .accessibilityHidden(true)
-            Text(state.label)
+            Text(job.stateLabel)
                 .font(.caption.weight(.medium))
         }
         .padding(.horizontal, 8)
         .padding(.vertical, 4)
-        .background(state.color.opacity(0.13), in: Capsule())
+        .background(job.stateColor.opacity(job.isRunningRetry ? 0.24 : 0.13), in: Capsule())
         .fixedSize()
     }
 }
@@ -1042,7 +1137,7 @@ struct JobDetailRow: View {
     let job: Job
     let monitor: Monitor
     let availableJobKeys: Set<[String]>
-    let showRelatedJob: (String) -> Void
+    let showRelatedJob: (String, String) -> Void
 
     var body: some View {
         HStack(alignment: .top, spacing: 12) {
@@ -1065,10 +1160,13 @@ struct JobDetailRow: View {
                     .foregroundStyle(.secondary)
                     .textSelection(.enabled)
                 if let id = job.resolvedBy, !id.isEmpty {
-                    relation(job.state == "resolved" && job.id.hasPrefix("bg-") && id.hasPrefix("bg-") ? tr("验收任务", "Verified by") : tr("成功补跑", "Resolved by retry"), id: id)
+                    relation(job.resolutionLabel, id: id)
                 }
                 if let id = job.retryOf, !id.isEmpty {
                     relation(tr("补跑自", "Retry of"), id: id)
+                }
+                if let id = job.recoveringBy, monitor.isRecoveringFailure(job.key) {
+                    relation(tr("当前补跑", "Current retry"), id: id)
                 }
                 if let note = job.note, !note.isEmpty {
                     Text(translatedNote(note))
@@ -1087,7 +1185,7 @@ struct JobDetailRow: View {
                             .font(.caption.weight(.semibold))
                             .monospacedDigit()
                     }
-                    StatePill(state: job.status)
+                    StatePill(job: job)
                 }
                 if let value = job.fraction {
                     ProgressStrip(value: value, color: job.status.color)
@@ -1124,9 +1222,10 @@ struct JobDetailRow: View {
     private func relation(_ label: String, id: String) -> some View {
         let text = "\(label) · \(id)"
         Group {
-            if availableJobKeys.contains([job.host, id]) {
+            let key = [job.host, id]
+            if availableJobKeys.contains(key) || monitor.isRecoveringFailure(key) {
                 Button {
-                    showRelatedJob(Job.location(host: job.host, id: id))
+                    showRelatedJob(job.host, id)
                 } label: {
                     Text(text).underline()
                 }
@@ -1169,7 +1268,7 @@ struct JobGroupRow: View {
     let monitor: Monitor
     let availableJobKeys: Set<[String]>
     @Binding var isExpanded: Bool
-    let showRelatedJob: (String) -> Void
+    let showRelatedJob: (String, String) -> Void
 
     private var job: Job { section.job }
 
@@ -1197,7 +1296,7 @@ struct JobGroupRow: View {
                     .accessibilityHint(isExpanded ? tr("收起作业", "Collapse jobs") : tr("展开作业", "Expand jobs"))
                 }
                 Spacer(minLength: 0)
-                StatePill(state: job.status)
+                StatePill(job: job)
             }
             .contextMenu {
                 FailureJobActions(job: job, monitor: monitor)
@@ -1370,7 +1469,7 @@ extension Job {
     func matchesSearch(_ needle: String) -> Bool {
         if needle.isEmpty { return true }
         return [title, name, location, id, group, purpose, note, isGroup ? tr("作业组", "Job group") : nil,
-                resolvedBy, retryOf, unitLabel, roleLabel, status.label].contains {
+                resolvedBy, retryOf, unitLabel, roleLabel, status.label, stateLabel].contains {
             $0?.localizedCaseInsensitiveContains(needle) == true
         }
     }
@@ -1442,9 +1541,9 @@ struct Dashboard: View {
         }
     }
 
-    private func revealJob(_ location: String) {
-        filter = .all
-        query = location
+    private func revealJob(host: String, id: String) {
+        filter = monitor.isRecoveringFailure([host, id]) ? .history : .all
+        query = Job.location(host: host, id: id)
     }
 
     var body: some View {
@@ -1536,7 +1635,7 @@ struct Dashboard: View {
                         .background(.orange.opacity(0.13), in: RoundedRectangle(cornerRadius: 8))
                     }
                     if filter == .history {
-                        failureHistory
+                        failureHistory(asOf: asOf, availableJobKeys: availableJobKeys)
                     } else if sections.isEmpty {
                         Text(emptyMessage)
                             .font(.callout)
@@ -1552,7 +1651,7 @@ struct Dashboard: View {
                                     monitor: monitor,
                                     availableJobKeys: availableJobKeys,
                                     isExpanded: Binding(
-                                        get: { groupExpansion[section.id] ?? isFiltering },
+                                        get: { groupExpansion[section.id] ?? (isFiltering || children.contains(where: \.isRunningRetry)) },
                                         set: { groupExpansion[section.id] = $0 }
                                     ),
                                     showRelatedJob: revealJob
@@ -1575,10 +1674,14 @@ struct Dashboard: View {
         .onChange(of: filter) { groupExpansion.removeAll() }
     }
 
-    @ViewBuilder private var failureHistory: some View {
+    @ViewBuilder private func failureHistory(asOf: Date, availableJobKeys: Set<[String]>) -> some View {
         let history = monitor.failureHistory.filter { $0.job.matchesSearch(needle) }
+        let recorded = Set(history.map(\.id))
+        let priorFailures = monitor.recoveringFailures.filter {
+            $0.matchesSearch(needle) && $0.failureIdentity.map(recorded.contains) != true
+        }
         let reported = monitor.reportedFailures
-        if history.isEmpty {
+        if history.isEmpty && priorFailures.isEmpty {
             Text(needle.isEmpty ? tr("暂无处理记录", "No failure history") : emptyMessage)
                 .font(.callout)
                 .foregroundStyle(.secondary)
@@ -1590,6 +1693,10 @@ struct Dashboard: View {
                     FailureHistoryRow(entry: entry, isReported: reported.contains(entry.id)) {
                         monitor.restoreFailure(entry.id)
                     }
+                }
+                ForEach(priorFailures, id: \.key) { job in
+                    JobDetailRow(asOf: asOf, job: job, monitor: monitor,
+                                 availableJobKeys: availableJobKeys, showRelatedJob: revealJob)
                 }
             }
         }
@@ -1608,12 +1715,22 @@ struct CompactJob: View {
     let asOf: Date
     let section: JobSection
 
-    private var job: Job { section.job }
-
     var body: some View {
-        VStack(alignment: .leading, spacing: 4) {
+        VStack(alignment: .leading, spacing: 5) {
+            summary(section)
+            ForEach(section.runningRetries, id: \.key) { job in
+                summary(JobSection(job: job, children: []))
+                    .padding(.leading, 12)
+            }
+        }
+        .font(.caption)
+    }
+
+    private func summary(_ section: JobSection) -> some View {
+        let job = section.job
+        return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
-                Circle().fill(job.status.color).frame(width: 6, height: 6)
+                Circle().fill(job.stateColor).frame(width: 6, height: 6)
                     .accessibilityHidden(true)
                 Text(job.title).lineLimit(1).truncationMode(.middle)
                     .help("\(job.title) · \(job.location)")
@@ -1648,14 +1765,17 @@ struct CompactJob: View {
                         .foregroundStyle(.secondary)
                         .fixedSize()
                         .accessibilityLabel(tr("进度 \(progress.formatted(.percent))", "Progress \(progress.formatted(.percent))"))
-                } else if !job.isGroup || section.runningCount == 0 {
+                } else if !job.isRunningRetry && (!job.isGroup || section.runningCount == 0) {
                     Text(job.status.label)
                         .foregroundStyle(.secondary)
                         .fixedSize()
                 }
             }
+            if job.isRunningRetry {
+                StatePill(job: job)
+            }
             if job.isGroup {
-                groupActivity
+                groupActivity(section)
                 if let eta = job.remainingSeconds {
                     HStack(spacing: 5) {
                         Text(tr("整组剩余", "Group remaining")).foregroundStyle(.secondary)
@@ -1670,28 +1790,27 @@ struct CompactJob: View {
                 ProgressStrip(value: progress, color: job.status.color)
             }
         }
-        .font(.caption)
         .accessibilityElement(children: .combine)
     }
 
     @ViewBuilder
-    private var groupActivity: some View {
+    private func groupActivity(_ section: JobSection) -> some View {
         if let roles = section.runningBreakdown {
             Text(roles).foregroundStyle(.secondary)
         }
-        if let unit = section.activeUnits.first, let label = unit.unitLabel {
+        if let unit = section.activeUnits.first(where: { !$0.isRunningRetry }), let label = unit.unitLabel {
             HStack(spacing: 6) {
                 Text(label)
                 if unit.progressBasis == "wrf", let fraction = unit.fraction {
                     Text("WRF \(fraction.formatted(.percent.precision(.fractionLength(0))))")
-                    if job.remainingSeconds == nil, let eta = unit.remainingSeconds {
+                    if section.job.remainingSeconds == nil, let eta = unit.remainingSeconds {
                         Remaining(deadline: asOf.addingTimeInterval(eta))
                     }
                 }
             }
             .monospacedDigit()
             .foregroundStyle(.secondary)
-            if job.remainingSeconds == nil, unit.remainingSeconds != nil {
+            if section.job.remainingSeconds == nil, unit.remainingSeconds != nil {
                 EstimateDetails(asOf: asOf, job: unit)
             }
         }

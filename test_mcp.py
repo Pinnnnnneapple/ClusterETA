@@ -65,6 +65,17 @@ class ToolTests(unittest.TestCase):
     def result(self, name, **arguments):
         return self.server.dispatch(call(name, **arguments))["result"]["structuredContent"]
 
+    def test_recovering_preserves_current_eta_and_hides_ids(self):
+        active, _, old = self.payload["jobs"][:3]
+        del old["resolvedBy"]
+        old.update(host=active["host"], recoveringBy=active["id"])
+        active.update(recoveringFrom=old["id"], retryOf=old["id"])
+        self.assertEqual(self.result("get_summary")["jobs"]["recovering"], 1)
+        row = self.result("list_jobs", state="running")["rows"][0]
+        self.assertTrue(row["resumed"])
+        self.assertEqual(row["eta_seconds"], 180)
+        self.assertNotIn("failed-id", json.dumps(row))
+
     def test_counts_and_privatized_fields(self):
         summary = self.result("get_summary")
         self.assertEqual(summary["jobs"], {"running": 1, "stale": 1, "resolved": 1, "unknown": 1})

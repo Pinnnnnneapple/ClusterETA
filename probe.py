@@ -188,7 +188,7 @@ def _job(jid, name, state, submit="", start="", run="", elapsed=None, resources=
                     job["_finish_lower"] = finish_epoch
     if start_epoch is not None and state != "queued":
         job["start_hint"] = str(start_epoch)
-        if precision > 1 and state in {"completed", "failed"}:
+        if precision > 1 and state in {"running", "completed", "failed"}:
             job["_start_upper"] = start_epoch + precision - 1
         # A minute-resolution timestamp only proves freshness after that minute.
         job["_fresh_after"] = start_epoch + (60 if precision == 60 else 0)

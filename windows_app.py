@@ -845,12 +845,12 @@ class Monitor(QObject):
 
     def render(self):
         now = time.time()
-        snapshot = current_snapshot(self.with_failure_history(self.snapshot), now)
+        snapshot = self.with_failure_history(current_snapshot(self.snapshot, now))
         zh, error, busy = self.zh, self.error_text(), self.worker is not None
-        self.details.render(snapshot, zh, self.dark, busy, error, self.floating.isVisible(), now)
-        self.details.show_history(self.preferences.failure_history, zh)
+        self.details.render(snapshot, zh, self.dark, busy, error, self.floating.isVisible(), now,
+                            failure_history=self.preferences.failure_history)
         self.details.setup_button.setEnabled(not busy and not self.closing and self.directory is not None)
-        self.floating.render(snapshot, zh, busy, error, now)
+        self.floating.render(snapshot, zh, busy, error, now, dark=self.dark)
         if self.floating.isVisible():
             self.floating.adjustSize()
             self.place_float(self.floating.pos())

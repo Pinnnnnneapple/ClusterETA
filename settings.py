@@ -6,7 +6,7 @@ import os
 import re
 from pathlib import Path, PurePosixPath
 
-from identity import job_number, single_job_id
+from identity import job_number, retry_scope_is_path, single_job_id
 from probe import log_rule_error
 from sources import _utc_seconds
 
@@ -150,7 +150,7 @@ def _validate_groups(host, where):
 
 
 def _validate_retry_links(host, where):
-    scopes, ids = set(), set()
+    scopes, ids = {}, {}
     for link, field in _records(host.get("retryLinks", []), f"{where}.retryLinks"):
         if link.keys() != {"unit", "cwd", "failed", "retry"}:
             raise ConfigError(f"{field} must contain unit, cwd, failed, and retry")
@@ -158,9 +158,7 @@ def _validate_retry_links(host, where):
         if not cwd.startswith("/") or ".." in PurePosixPath(cwd).parts:
             raise ConfigError(f"{field}.cwd must be an absolute scheduler working directory")
         scope = (cwd, unit)
-        if scope in scopes:
-            raise ConfigError(f"{field}.unit must be unique within the host and working directory")
-        scopes.add(scope)
+        scopes.setdefault(scope, []).append(link)
         exact = {}
         for side, timing in (("failed", "finishedExact"), ("retry", "submittedExact")):
             attempt, location = link[side], f"{field}.{side}"
@@ -170,9 +168,9 @@ def _validate_retry_links(host, where):
             if not single_job_id(identifier, host["scheduler"]):
                 raise ConfigError(f"{location}.id must be a nonarray scheduler job ID")
             sequence = job_number(identifier)
-            if sequence in ids:
+            if sequence in ids and ids[sequence] != scope:
                 raise ConfigError(f"{location}.id must be unique across retryLinks on this host")
-            ids.add(sequence)
+            ids[sequence] = scope
             _text(attempt, "name", location)
             times = ("submitted", timing) if timing in attempt else ("submitted",)
             for key in times:
@@ -185,9 +183,12 @@ def _validate_retry_links(host, where):
                 exact[side] = attempt[timing]
         if exact and (len(exact) != 2 or exact["failed"] >= exact["retry"]):
             raise ConfigError(f"{field} requires matching exact times with failure before retry")
+    if any(not retry_scope_is_path(links) for links in scopes.values()):
+        raise ConfigError(f"{where}.retryLinks unit must be unique or describe one unambiguous chain")
 
 
 def _validate_background(value, field, ids, directory=None):
+    tasks, retry_parents = {}, {}
     for task, where in _records(value, field):
         identifier = _text(task, "id", where)
         if not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,63}", identifier):
@@ -195,9 +196,12 @@ def _validate_background(value, field, ids, directory=None):
         if identifier in ids:
             raise ConfigError(f"{where}.id must be unique across backgroundTasks")
         ids.add(identifier)
+        tasks[identifier] = (task, where)
+        if "retryOf" in task:
+            retry_parents[identifier] = _text(task, "retryOf", where)
         for key in ("name", "script"):
             _text(task, key, where)
-        for key in ("project", "purpose", "unit"):
+        for key in ("project", "purpose", "unit", "retryUnit"):
             if key in task:
                 _text(task, key, where)
         for key in ("file", "manifest", "exitFile"):
@@ -229,6 +233,15 @@ def _validate_background(value, field, ids, directory=None):
                 raise ValueError
         except (ValueError, OverflowError, OSError):
             raise ConfigError(f"{where}.expected.started_utc must be an ISO timestamp in UTC") from None
+    for identifier, parent in retry_parents.items():
+        task, where = tasks[identifier]
+        if parent not in tasks or parent == identifier:
+            raise ConfigError(f"{where}.retryOf must reference a different task in the same list")
+        original, _ = tasks[parent]
+        if _utc_seconds(task["expected"]["started_utc"]) <= _utc_seconds(original["expected"]["started_utc"]):
+            raise ConfigError(f"{where}.retryOf must reference an earlier launch")
+        if task.get("retryUnit") != original.get("retryUnit"):
+            raise ConfigError(f"{where}.retryUnit must match the original task")
 
 
 def load_config(path: Path) -> dict:

@@ -2,6 +2,7 @@
 
 import math
 import re
+from collections import Counter
 from datetime import datetime
 from html import escape
 from pathlib import Path
@@ -31,6 +32,7 @@ STATES = {
     "handled": ("已处理", "Handled", "#526478", "#a0b3c7"),
 }
 STATE_ORDER = {state: order for order, state in enumerate(STATES)}
+RECOVERED = ("已恢复运行", "Running after retry", "#816500", "#f3cc59")
 DIAGNOSTICS = {
     "连接超时": "Connection timed out", "SSH 连接失败": "SSH connection failed",
     "找不到 SSH 客户端": "SSH client not found", "采集失败": "Collection failed",
@@ -127,6 +129,10 @@ def state_label(state, zh):
     return tr(zh, *STATES[state][:2])
 
 
+def job_status(job):
+    return RECOVERED if job.get("_retryRunning") else STATES[state_of(job)]
+
+
 def job_key(job):
     return job["host"], job["id"]
 
@@ -170,6 +176,8 @@ def stale_snapshot(snapshot):
     jobs = []
     for job in snapshot["jobs"]:
         row = dict(job, state="stale", eta=None, eta_spread=None, etaSource=None, etaReason="stale")
+        for field in ("recoveringBy", "recoveringFrom", "_retryHidden", "_retryRunning"):
+            row.pop(field, None)
         if job["state"] == "failed" and not job.get("resolvedBy"):
             row["_staleFailure"] = True
         if job["id"].startswith("bg-") and str(job.get("resolvedBy") or "").startswith("bg-"):
@@ -181,9 +189,47 @@ def stale_snapshot(snapshot):
 
 
 def current_snapshot(snapshot, now):
-    if snapshot is not None and not 0 <= now - snapshot["updated"] <= FRESH_SECONDS:
+    if snapshot is None:
+        return None
+    if not 0 <= now - snapshot["updated"] <= FRESH_SECONDS:
         return stale_snapshot(snapshot)
-    return snapshot
+    jobs = snapshot["jobs"]
+    if not any(job.get("recoveringFrom") for job in jobs):
+        return snapshot
+    counts = Counter(map(job_key, jobs))
+    unique = {job_key(job): job for job in jobs if counts[job_key(job)] == 1}
+    collapsed, running = {}, set()
+    for key, retry in unique.items():
+        host, identifier = key
+        previous_id = retry.get("recoveringFrom")
+        if (retry["state"] != "running" or previous_id != retry.get("retryOf")
+                or retry.get("etaReason") in ("stale_progress", "invalid_progress")):
+            continue
+        seen = {identifier}
+        chain = []
+        # Each failed ancestor points at the live retry, and retryOf walks back one attempt.
+        while isinstance(previous_id, str) and previous_id and previous_id not in seen:
+            previous_key = host, previous_id
+            previous = unique.get(previous_key)
+            if (previous is None or previous["state"] != "failed" or previous.get("resolvedBy")
+                    or previous.get("recoveringBy") != identifier):
+                break
+            chain.append(previous_key)
+            seen.add(previous_id)
+            previous_id = previous.get("retryOf")
+        if not chain or (isinstance(previous_id, str) and previous_id in seen):
+            continue
+        collapsed.update((previous_key, identifier) for previous_key in chain)
+        running.add(key)
+    presented = []
+    for job in jobs:
+        key = job_key(job)
+        if key in collapsed:
+            job = dict(job, _retryHidden=collapsed[key])
+        elif key in running:
+            job = dict(job, _retryRunning=True)
+        presented.append(job)
+    return dict(snapshot, jobs=presented)
 
 
 def remaining(job, updated, now):
@@ -387,14 +433,20 @@ def group_lines(job, children, zh, updated, now, max_units, *, compact=False):
     if activity:
         lines.append(" · ".join(activity))
 
-    units = sorted((child for child in workers if state_of(child) == "running" and type(child.get("unitIndex")) is int),
-                   key=lambda child: (child["unitIndex"], natural_key(child["id"])))
+    units = sorted((child for child in running_jobs if child.get("_retryRunning") or
+                    (child.get("role") == "worker" and type(child.get("unitIndex")) is int)),
+                   key=lambda child: (not child.get("_retryRunning"), number(child.get("unitIndex")) or 0,
+                                      natural_key(child["id"])))
     for unit in units[:max_units]:
+        recovered = unit.get("_retryRunning")
         wrf = unit.get("progressBasis") == "wrf"
-        progress = fraction(unit) if wrf else None
-        eta = remaining(unit, updated, now) if wrf else None
+        progress = fraction(unit) if wrf or recovered else None
+        eta = remaining(unit, updated, now) if wrf or recovered else None
         value = f"{progress:.0%}" if progress is not None else tr(zh, "进度未知", "Progress unknown")
-        parts = [unit_label(unit, zh), f"WRF {value}" if wrf else value]
+        parts = [unit_label(unit, zh) or unit["id"]]
+        if recovered:
+            parts.append(tr(zh, *RECOVERED[:2]))
+        parts.append(f"WRF {value}" if wrf else value)
         if eta is not None:
             parts.append(tr(zh, "剩余", "ETA") + " " + duration(eta, zh))
         lines.append(" · ".join(parts))
@@ -582,14 +634,14 @@ class JobsModel(QAbstractItemModel):
             font.setBold(True)
             return font
         if role == Qt.ItemDataRole.ForegroundRole and (col == 0 or state == "handled"):
-            return QColor(STATES[state][3 if self.dark else 2])
+            return QColor(job_status(job)[3 if self.dark else 2])
         if role in (Qt.ItemDataRole.DisplayRole, self.sort_role):
             sorting = role == self.sort_role
             if col == 0:
                 alerts = self.alerts.get(job_key(job), ())
                 if sorting:
                     return min(STATE_ORDER[state], *alerts) if alerts else STATE_ORDER[state]
-                return state_label(state, self.zh) + (f" · ⚠ {len(alerts)}" if alerts else "")
+                return tr(self.zh, *job_status(job)[:2]) + (f" · ⚠ {len(alerts)}" if alerts else "")
             if col in (1, 2, 3, 4):
                 value = display(job, ("project", "purpose", "host", "id")[col - 1], self.zh, self.demo)
                 if col == 2:
@@ -707,6 +759,8 @@ class Details(QWidget):
         self.history_button.setMenu(self.history_menu)
         self.history_button.hide()
         self.history_entries = {}
+        self.retry_history = {}
+        self.history_selection = None
         self.history_menu.aboutToShow.connect(self.populate_history)
         self.updated_text = label(quiet=True)
         controls.addWidget(self.search, 1)
@@ -783,11 +837,17 @@ class Details(QWidget):
     def show_history(self, entries, zh):
         self.history_entries = entries
         self.history_button.setText(tr(zh, "失败处理记录", "Failure history"))
-        self.history_button.setVisible(bool(entries))
+        self.history_button.setVisible(bool(entries or self.retry_history))
 
     def populate_history(self):
         zh = self.model.zh
         self.history_menu.clear()
+        for key, row in self.retry_history.items():
+            title = f"{row['host']} / {row['id']} / {row['name']}"
+            caption = tr(zh, f"查看失败记录 {title}", f"View failed attempt {title}").replace("&", "&&")
+            self.history_menu.addAction(caption, lambda _checked=False, key=key: self.show_retry_history(key))
+        if self.retry_history and self.history_entries:
+            self.history_menu.addSeparator()
         for key, row in reversed(self.history_entries.items()):
             status = (tr(zh, "已移除", "Removed") if row["status"] == "removed"
                       else tr(zh, "已处理", "Handled"))
@@ -795,6 +855,13 @@ class Details(QWidget):
             title = f"{row['host']} / {row['id']} / {row['name']} · {stamp} · {status}"
             caption = tr(zh, f"恢复 {title}", f"Restore {title}").replace("&", "&&")
             self.history_menu.addAction(caption, lambda _checked=False, key=key: self.disposition_requested.emit(key, "restore"))
+
+    def show_retry_history(self, key):
+        job = self.retry_history.get(key)
+        if job is not None:
+            self.table.setCurrentIndex(QModelIndex())
+            self.history_selection = key
+            self.show_record(job)
 
     def remember_expansion(self, index, expanded):
         job = self.job_at(index)
@@ -810,7 +877,8 @@ class Details(QWidget):
                 if children:
                     index = self.proxy.mapFromSource(self.model.index_for(key))
                     if index.isValid():
-                        self.table.setExpanded(index, expansion.get(key, searching))
+                        show_retry = any(child.get("_retryRunning") for child in children)
+                        self.table.setExpanded(index, expansion.get(key, searching or show_retry))
 
     def restore_selection(self, key):
         index = self.proxy.mapFromSource(self.model.index_for(key))
@@ -829,9 +897,10 @@ class Details(QWidget):
         self.restore_expansion()
         self.restore_selection(job_key(selected) if selected else None)
 
-    def render(self, snapshot, zh, dark, busy, error, floating, now):
+    def render(self, snapshot, zh, dark, busy, error, floating, now, *, failure_history=None):
         selected = self.job_at(self.table.currentIndex())
         selected_key = job_key(selected) if selected else None
+        history_key = self.history_selection
         self.setWindowTitle(tr(zh, "ClusterETA · 作业详情", "ClusterETA · Job details"))
         self.title.setText(tr(zh, "集群作业", "Cluster jobs"))
         self.float_button.setText(tr(zh, "隐藏浮窗", "Hide float") if floating else tr(zh, "显示浮窗", "Show float"))
@@ -842,7 +911,10 @@ class Details(QWidget):
         self.search.setPlaceholderText(tr(zh, "搜索项目、作业 ID 或集群", "Search project, job ID or cluster"))
         self.search.setAccessibleName(self.search.placeholderText())
         self.updated_text.setText(update_text(snapshot, busy, zh))
-        jobs = snapshot["jobs"] if snapshot else []
+        all_jobs = snapshot["jobs"] if snapshot else []
+        self.retry_history = {job_key(job): job for job in all_jobs if job.get("_retryHidden")}
+        jobs = [job for job in all_jobs if not job.get("_retryHidden")]
+        self.show_history(failure_history or {}, zh)
         scheduler_jobs = [job for job in jobs if not job["id"].startswith("@")]
         counts = (sum(state_of(job) == "running" for job in scheduler_jobs),
                   sum(state_of(job) == "queued" for job in scheduler_jobs),
@@ -862,12 +934,18 @@ class Details(QWidget):
         self.banner.setText("\n".join(messages))
         self.banner.setToolTip(tooltip("\n".join(error_text(item, zh) for item in errors)))
         self.banner.setVisible(bool(messages))
-        self.model.set_snapshot(snapshot, zh, dark, now)
+        self.model.set_snapshot(dict(snapshot, jobs=jobs) if self.retry_history else snapshot, zh, dark, now)
         self.restore_expansion()
-        self.restore_selection(selected_key)
+        if history_key in self.retry_history:
+            self.show_retry_history(history_key)
+        else:
+            self.restore_selection(history_key or selected_key)
 
     def show_job(self, index):
-        job = self.job_at(index)
+        self.history_selection = None
+        self.show_record(self.job_at(index))
+
+    def show_record(self, job):
         zh, demo = self.model.zh, self.model.demo
         if job is None:
             self.inspector_title.setText(tr(zh, "没有匹配的作业", "No matching jobs") if self.search.text() else
@@ -880,7 +958,7 @@ class Details(QWidget):
         progress = fraction(job)
         eta = remaining(job, self.model.updated, self.model.now)
         basis = "WRF" if job.get("progressBasis") == "wrf" else tr(zh, "进度", "Progress")
-        parts = [state_label(state_of(job), zh), basis + " " +
+        parts = [tr(zh, *job_status(job)[:2]), basis + " " +
                  (MISSING if progress is None else f"{progress:.0%}"),
                  tr(zh, "预计剩余", "ETA") + " " + duration(eta, zh)]
         done, total = number(job.get("done")), number(job.get("total"))
@@ -897,10 +975,13 @@ class Details(QWidget):
         self.job_metrics.setText("\n".join(filter(None, (metrics, estimate))))
         notes = [notes_for(job, zh, eta is not None)]
         if job.get("resolvedBy"):
-            if job.get("state") == "resolved" and job["id"].startswith("bg-") and str(job["resolvedBy"]).startswith("bg-"):
+            if (job.get("state") == "resolved" and job["id"].startswith("bg-")
+                    and str(job["resolvedBy"]).startswith("bg-")):
                 notes.append(tr(zh, f"验收任务 {job['resolvedBy']}", f"Verified by {job['resolvedBy']}"))
             else:
                 notes.append(tr(zh, f"已由重试 {job['resolvedBy']} 解决", f"Resolved by retry {job['resolvedBy']}"))
+        if retry := job.get("_retryHidden"):
+            notes.append(tr(zh, f"重试任务 {retry} 正在运行", f"Retry {retry} is running"))
         if job.get("retryOf"):
             notes.append(tr(zh, f"重试自 {job['retryOf']}", f"Retry of {job['retryOf']}"))
         self.job_notes.setText(" · ".join(filter(None, notes)))
@@ -1017,11 +1098,11 @@ class FloatWindow(QWidget):
         self.layout().activate()
         self.adjustSize()
 
-    def render(self, snapshot, zh, busy, error, now):
+    def render(self, snapshot, zh, busy, error, now, *, dark=False):
         self.open_button.setText(tr(zh, "详情", "Details"))
         self.close_button.setAccessibleName(tr(zh, "隐藏浮窗", "Hide float"))
         self.handle.setToolTip(tr(zh, "拖动移动浮窗", "Drag to move the floating window"))
-        jobs = snapshot["jobs"] if snapshot else []
+        jobs = [job for job in snapshot["jobs"] if not job.get("_retryHidden")] if snapshot else []
         actual_jobs = [job for job in jobs if not job["id"].startswith("@")]
         demo = bool(snapshot and snapshot.get("demo"))
         failures = len(snapshot["errors"]) if snapshot else 0
@@ -1055,14 +1136,23 @@ class FloatWindow(QWidget):
             _, job, members = candidates[row]
             set_float_text(name, job_title(job, zh, demo), width - 57)
             eta, progress = remaining(job, updated, now), fraction(job)
-            parts = [job["host"], state_label(state_of(job), zh)]
+            parts = [job["host"], tr(zh, *job_status(job)[:2])]
+            recovery_color = RECOVERED[3 if dark else 2]
+            status.setStyleSheet(f"color: {recovery_color}" if job.get("_retryRunning") else "")
             if is_group(job):
                 running = len(running_members(members))
                 if running:
                     badge = tr(zh, f"运行 ×{running}", f"Running ×{running}")
                     parts = [badge, job["host"]] if state_of(job) == "running" else [badge, *parts]
                 text = "\n".join(group_lines(job, members, zh, updated, now, 1, compact=True))
-                group_info.setText(text)
+                recovered_label = tr(zh, *RECOVERED[:2])
+                if any(member.get("_retryRunning") for member in members):
+                    group_info.setTextFormat(Qt.TextFormat.RichText)
+                    colored = f'<span style="color: {recovery_color}">{recovered_label}</span>'
+                    group_info.setText(escape(text).replace("\n", "<br>").replace(recovered_label, colored))
+                else:
+                    group_info.setTextFormat(Qt.TextFormat.PlainText)
+                    group_info.setText(text)
                 group_info.setToolTip(tooltip(text))
                 group_info.setVisible(bool(text))
             else:

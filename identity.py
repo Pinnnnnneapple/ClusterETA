@@ -14,6 +14,7 @@ PURPOSES = {
 RETRY = re.compile(r"(?i)^(.+?)[_.-](?:retry|rerun)[_.-]?[1-9]\d*$")
 WINDOW = 24 * 3600
 RETENTION = 30 * 86400
+LINKED_STATES = frozenset({"running", "failed", "completed"})
 SINGLE_JOB_IDS = {
     "slurm": re.compile(r"[0-9]+"),
     "lsf": re.compile(r"[0-9]+(?:@[\w.-]+)?", re.ASCII),
@@ -119,35 +120,47 @@ def _current_proof(saved, now):
 
 def invalidate_explicit_retry_cache(host, cache, now):
     """Remove stale explicit links if configuration changed during an outage."""
-    configured = {_proof_key(link) for link in host.get("retryLinks", [])}
+    configured = {_proof_key(link): [link["failed"]["id"], link["retry"]["id"]]
+                  for link in host.get("retryLinks", [])}
+    previous = cache.get("explicitLinkIds", configured)
     proofs = cache.get("explicitResolutions", {})
-    retired = set()
+    retired = {tuple(previous[key]) for key in previous.keys() - configured.keys()}
     for key, saved in tuple(proofs.items()):
         if key not in configured or not _current_proof(saved, now):
-            retired.update((saved["failedId"], saved["retryId"]))
+            retired.add((saved["failedId"], saved["retryId"]))
             del proofs[key]
-    for row in cache.get("rows", []):
-        if row["id"] in retired:
-            row.pop("resolvedBy", None)
-            row.pop("retryOf", None)
+    index = {row["id"]: row for row in cache.get("rows", [])}
+    ancestors = set()
+    for old_id, new_id in retired:
+        current = old_id
+        while current in index and current not in ancestors:
+            ancestors.add(current)
+            current = index[current].get("retryOf")
+        if new_id in index and index[new_id].get("retryOf") == old_id:
+            index[new_id].pop("retryOf")
+    for identifier in ancestors:
+        index[identifier].pop("resolvedBy", None)
+    if configured or "explicitLinkIds" in cache:
+        cache["explicitLinkIds"] = configured
 
 
-def _explicit_attempt(row, attempt, host, cwd, state, counts):
-    if (row["host"] != host["name"] or row["state"] != state or row.get("cwd") != cwd
+def _explicit_attempt(row, attempt, host, cwd, states, counts):
+    if (row["host"] != host["name"] or row["state"] not in states or row.get("cwd") != cwd
             or counts[job_number(row["id"])] != 1
             or not single_job_id(row["id"], host["scheduler"])
             or (host["scheduler"] == "lsf" and LSF_ARRAY_NAME.search(row["name"]))
             or any(row.get(field) != attempt[field] for field in ("id", "name", "submitted"))):
         return False
     submitted, finished = row.get("submitted"), row.get("finished")
-    return (type(submitted) is int and type(finished) is int
-            and 0 < submitted <= finished)
+    return (type(submitted) is int and submitted > 0
+            and (row["state"] == "running" or (type(finished) is int and submitted <= finished)))
 
 
 def _explicit_order(old, new, failed, retry, now):
     earliest_finish = old.get("_finish_lower", old["finished"])
     latest_submit = new.get("_submit_upper", new["submitted"])
-    for row in (old, new):
+    new_end = new.get("finished") if new["state"] != "running" else now
+    for row, end in ((old, old["finished"]), (new, new_end)):
         start = row.get("start_hint")
         if start is None:
             continue
@@ -155,19 +168,18 @@ def _explicit_order(old, new, failed, retry, now):
             return False
         start = int(start)
         upper = row.get("_start_upper", start)
-        if start > row["finished"] or upper < row["submitted"]:
+        if start > end or upper < row["submitted"]:
             return False
         if row is old:
             earliest_finish = max(earliest_finish, start)
         else:
             latest_submit = min(latest_submit, upper)
-    if (not old["finished"] <= now + 60 or not new["finished"] <= now + 60
-            or not new["submitted"] <= now):
+    if old["finished"] > now + 60 or new_end > now + 60 or new["submitted"] > now:
         return False
     if "finishedExact" in failed and "submittedExact" in retry:
         end, submit = failed["finishedExact"], retry["submittedExact"]
         return (max(old["submitted"], earliest_finish) <= end <= old["finished"]
-                and new["submitted"] <= submit <= min(latest_submit, new["finished"], now)
+                and new["submitted"] <= submit <= min(latest_submit, new_end, now)
                 and end < submit <= end + WINDOW)
     return ("finishedExact" not in failed and "submittedExact" not in retry
             and old["finished"] < new["submitted"] <= latest_submit <= earliest_finish + WINDOW)
@@ -178,18 +190,63 @@ def _row_proof(row):
     return hashlib.sha256(json.dumps([row.get(field) for field in fields]).encode()).hexdigest()
 
 
+def retry_scope_is_path(links):
+    """One attested chain per work unit, with the same identity at shared endpoints."""
+    previous, following, bindings = {}, {}, {}
+    for link in links:
+        failed, retry = (link[side] for side in ("failed", "retry"))
+        old_id, new_id = (job_number(attempt["id"]) for attempt in (failed, retry))
+        if old_id in following or new_id in previous or old_id == new_id:
+            return False
+        for identifier, attempt in ((old_id, failed), (new_id, retry)):
+            binding = (attempt["id"], attempt["name"], attempt["submitted"])
+            if identifier in bindings and bindings[identifier] != binding:
+                return False
+            bindings[identifier] = binding
+        previous[new_id] = old_id
+        following[old_id] = new_id
+    roots = following.keys() - previous.keys()
+    if len(roots) != 1:
+        return False
+    identifier = next(iter(roots))
+    for _ in links:
+        identifier = following.get(identifier)
+        if identifier is None:
+            return False
+    return identifier not in following
+
+
+def apply_retry_links(pairs):
+    """Describe validated adjacent attempts and propagate a healthy terminal state."""
+    parents = {}
+    for old, new in pairs:
+        parents[new["id"]] = old
+        new["retryOf"] = old["id"]
+    for old, new in pairs:
+        if new["state"] == "running":
+            new["recoveringFrom"] = old["id"]
+            field, target = "recoveringBy", new["id"]
+        elif new["state"] == "completed" or new.get("resolvedBy"):
+            field, target = "resolvedBy", new.get("resolvedBy", new["id"])
+        else:
+            continue
+        while old is not None:
+            old[field] = target
+            old = parents.get(old["id"])
+
+
 def _link_explicit_retries(rows, host, cache, now):
     links = host.get("retryLinks", [])
-    if not links:
-        if "explicitResolutions" in cache:
-            cache["explicitResolutions"] = {}
-        return {}
-    claims = Counter(job_number(link[side]["id"]) for link in links for side in ("failed", "retry"))
-    scopes = Counter((link["cwd"], link["unit"]) for link in links)
+    scopes, claims = defaultdict(list), defaultdict(set)
+    for link in links:
+        scope = (link["cwd"], link["unit"])
+        scopes[scope].append(link)
+        for side in ("failed", "retry"):
+            claims[job_number(link[side]["id"])].add(scope)
     counts = Counter(job_number(row["id"]) for row in rows)
     by_id = {row["id"]: row for row in rows}
     previous = cache.get("explicitResolutions", {})
-    proofs = {}
+    proofs, pairs = {}, []
     rules = host.get("retryUnits", {})
     units, submissions = defaultdict(set), defaultdict(set)
     for row in rows:
@@ -200,52 +257,82 @@ def _link_explicit_retries(rows, host, cache, now):
                 units[row.get("cwd"), unit].add(row["id"])
             if type(row.get("submitted")) is int:
                 submissions[row.get("cwd"), row["name"], row["submitted"]].add(row["id"])
-    for link in links:
-        failed, retry = link["failed"], link["retry"]
-        failed_id, retry_id = failed["id"], retry["id"]
-        attempts = {failed_id, retry_id}
-        scope = (link["cwd"], link["unit"])
-        if (scopes[scope] != 1 or any(claims[job_number(i)] != 1 for i in (failed_id, retry_id))
-                or units[scope] - attempts
-                or any(submissions[link["cwd"], side["name"], side["submitted"]] - attempts
-                       for side in (failed, retry))):
+    for scope, path in scopes.items():
+        attempts = {link[side]["id"] for link in path for side in ("failed", "retry")}
+        if (not retry_scope_is_path(path) or units[scope] - attempts
+                or any(len(claims[job_number(i)]) != 1 for i in attempts)):
             continue
-        old, new = by_id.get(failed_id), by_id.get(retry_id)
-        if old is None or not _explicit_attempt(old, failed, host, link["cwd"], "failed", counts):
-            continue
-        key = _proof_key(link)
-        saved = previous.get(key)
-        old_proof = _row_proof(old)
-        if new is None:
-            if (_current_proof(saved, now) and saved["old"] == old_proof
-                    and not counts[job_number(retry_id)] and old["finished"] <= now + 60):
-                old["resolvedBy"] = retry_id
-                proofs[key] = saved
-            continue
-        if (not _explicit_attempt(new, retry, host, link["cwd"], "completed", counts)
-                or not _explicit_order(old, new, failed, retry, now)):
-            continue
-        old["resolvedBy"] = retry_id
-        new["retryOf"] = failed_id
-        proofs[key] = {"failedId": failed_id, "retryId": retry_id, "old": old_proof, "seen": now}
-    cache["explicitResolutions"] = proofs
+        for link in path:
+            failed, retry = link["failed"], link["retry"]
+            failed_id, retry_id = failed["id"], retry["id"]
+            if any(submissions[link["cwd"], side["name"], side["submitted"]] - {side["id"]}
+                   for side in (failed, retry)):
+                continue
+            old, new = by_id.get(failed_id), by_id.get(retry_id)
+            if old is None or not _explicit_attempt(old, failed, host, link["cwd"], {"failed"}, counts):
+                continue
+            key = _proof_key(link)
+            saved = previous.get(key)
+            old_proof = _row_proof(old)
+            if new is None:
+                if (_current_proof(saved, now) and saved["old"] == old_proof
+                        and not counts[job_number(retry_id)] and old["finished"] <= now + 60):
+                    old["resolvedBy"] = retry_id
+                    proofs[key] = saved
+                continue
+            if (not _explicit_attempt(new, retry, host, link["cwd"], LINKED_STATES, counts)
+                    or not _explicit_order(old, new, failed, retry, now)):
+                continue
+            pairs.append((old, new))
+            if new["state"] == "completed":
+                proofs[key] = {"failedId": failed_id, "retryId": retry_id, "old": old_proof, "seen": now}
+    if proofs or "explicitResolutions" in cache:
+        cache["explicitResolutions"] = proofs
+    if links or "explicitLinkIds" in cache:
+        cache["explicitLinkIds"] = {_proof_key(link): [link["failed"]["id"], link["retry"]["id"]] for link in links}
+    apply_retry_links(pairs)
     return claims
+
+
+def _inferred_retry(old, new, unit, now):
+    if old["state"] != "failed" or new["state"] not in LINKED_STATES:
+        return False
+    end = old.get("finished")
+    earliest_end = old.get("_finish_lower", end)
+    latest_submit = new.get("_submit_upper", new["submitted"])
+    new_end = now if new["state"] == "running" else new.get("finished")
+    if (type(end) is not int or type(new_end) not in (int, float)
+            or not 0 < old["submitted"] <= end <= now + 60
+            or not end < new["submitted"] <= latest_submit <= earliest_end + WINDOW
+            or not new["submitted"] <= min(now, new_end) or new_end > now + 60):
+        return False
+    start = new.get("start_hint")
+    if start is not None:
+        if not isinstance(start, str) or not re.fullmatch(r"[0-9]{1,16}", start):
+            return False
+        start = int(start)
+        if start > new_end or new.get("_start_upper", start) < new["submitted"]:
+            return False
+    return ((unit and new.get("commandKey"))
+            or (RETRY.fullmatch(new["name"]) and new["name"] != old["name"]))
 
 
 def identify(rows, host, cache, now):
     """Operate within one scheduler response; preserve raw scheduler states."""
     groups = defaultdict(list)
-    ids = Counter(r["id"] for r in rows)
+    counts = Counter(job_number(row["id"]) for row in rows)
     rules = host.get("retryUnits", {})
     for row in rows:
         label(row, host)
-        for key in ("retryOf", "resolvedBy"):
+        for key in ("retryOf", "resolvedBy", "recoveringBy", "recoveringFrom"):
             row.pop(key, None)
         name = row["name"]
         match = RETRY.fullmatch(name)
         base = match[1] if match else name
         unit = rules.get(name) or rules.get(base)
-        if fingerprint(row, unit):
+        if (type(row.get("submitted")) is int and fingerprint(row, unit)
+                and row["host"] == host["name"]
+                and not (host["scheduler"] == "lsf" and LSF_ARRAY_NAME.search(name))):
             key = (row["host"], row["cwd"], row.get("commandKey"),
                    ("unit", unit) if unit else ("base", base))
             groups[key].append(row)
@@ -254,38 +341,25 @@ def identify(rows, host, cache, now):
     previous = cache.get("resolutions", {})
     retained = {}
     for key, members in groups.items():
-        if any(ids[r["id"]] != 1 or (explicit and job_number(r["id"]) in explicit)
-               for r in members):
-            continue
-        failures = [r for r in members if r["state"] == "failed"]
-        if len(failures) != 1:
-            continue
-        old = failures[0]
-        end = old.get("finished")
-        if not end or not old["submitted"] <= end <= now + 60:
+        if any(counts[job_number(r["id"])] != 1 or job_number(r["id"]) in explicit for r in members):
             continue
         unit = key[-1][1] if key[-1][0] == "unit" else None
-        token = fingerprint(old, unit)
+        members.sort(key=lambda r: r["submitted"])
+        pairs = list(zip(members, members[1:]))
+        if not all(_inferred_retry(old, new, unit, now) for old, new in pairs):
+            continue
+        final = members[-1]
+        token = fingerprint(final, unit)
         saved = previous.get(token)
-        others = [r for r in members if r is not old]
-        if (not others and _current_proof(saved, now) and not ids[saved["id"]]
-                and job_number(saved["id"]) not in explicit):
-            old["resolvedBy"] = saved["id"]
+        if (final["state"] == "failed" and _current_proof(saved, now)
+                and not counts[job_number(saved["id"])] and job_number(saved["id"]) not in explicit):
+            final["resolvedBy"] = saved["id"]
             retained[token] = saved
-            continue
-        if len(others) != 1:
-            continue
-        new = others[0]
-        if (new["state"] != "completed" or not end < new["submitted"] <= end + WINDOW
-                or not new["submitted"] <= now or not new.get("finished")
-                or not new["submitted"] <= new["finished"] <= now + 60):
-            continue
-        if (not unit or not new.get("commandKey")) and (
-                not RETRY.fullmatch(new["name"]) or new["name"] == old["name"]):
-            continue
-        old["resolvedBy"] = new["id"]
-        new["retryOf"] = old["id"]
-        retained[token] = {"id": new["id"], "seen": now}
+        apply_retry_links(pairs)
+        for old, _ in pairs:
+            if old.get("resolvedBy"):
+                retained[fingerprint(old, unit)] = {"id": old["resolvedBy"],
+                                                      "seen": saved["seen"] if final.get("resolvedBy") else now}
     cache["resolutions"] = retained
     for row in rows:
         row.pop("commandKey", None)
@@ -293,6 +367,20 @@ def identify(rows, host, cache, now):
         row.pop("_finish_lower", None)
         row.pop("_submit_upper", None)
         row.pop("_start_upper", None)
+
+
+def clear_unhealthy_recovery(rows):
+    """A current scheduler RUNNING state can be downgraded by progress checks."""
+    unhealthy = {row["id"] for row in rows if row.pop("_unhealthyRetry", False)}
+    healthy = {row["id"] for row in rows if row["state"] == "running" and row["id"] not in unhealthy
+               and row.get("etaReason") not in {"stale_progress", "invalid_progress"}}
+    failed = {row["id"] for row in rows if row["state"] == "failed"}
+    for row in rows:
+        if row.get("recoveringBy") not in healthy or row["id"] not in failed:
+            row.pop("recoveringBy", None)
+        if "recoveringFrom" in row and (row["id"] not in healthy or row["recoveringFrom"] not in failed):
+            row.pop("recoveringFrom")
+            row.pop("retryOf", None)
 
 
 def _array_member(row, scheduler):

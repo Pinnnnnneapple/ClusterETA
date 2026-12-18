@@ -4,6 +4,7 @@ from copy import deepcopy
 from datetime import datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from unittest.mock import patch
 
 from collect import snapshot
 from identity import identify
@@ -137,6 +138,65 @@ class IdentityTests(unittest.TestCase):
         self.assertNotIn("resolvedBy",a)
 
 
+    def test_inferred_running_chain_and_again_failed(self):
+        a, b = pair()
+        b["state"] = "failed"
+        c = dict(b, id="13", name="sim_x_gate", submitted=220, state="running", start_hint="224")
+        del c["finished"]
+        chain = [a, b, c]
+        rows = deepcopy(chain)
+        identify(rows, HOST, {}, 250)
+        self.assertEqual([r.get("recoveringBy") for r in rows], ["13", "13", None])
+        self.assertEqual([r.get("retryOf") for r in rows], [None, "11", "12"])
+        self.assertEqual(rows[-1]["recoveringFrom"], "12")
+        self.assertEqual([r["state"] for r in rows], ["failed", "failed", "running"])
+        for state in ("failed", "completed", "queued", "stale", "stalled"):
+            with self.subTest(state=state):
+                rows = deepcopy(chain)
+                rows[-1].update(state=state, finished=249)
+                cache = {}
+                identify(rows, HOST, cache, 250)
+                self.assertFalse(any("recoveringBy" in row for row in rows))
+                if state == "completed":
+                    self.assertEqual(rows[0]["resolvedBy"], "13")
+                    self.assertEqual(rows[-1]["retryOf"], "12")
+                    scrolled = deepcopy(chain[:2])
+                    identify(scrolled, HOST, cache, 300)
+                    self.assertEqual([r["resolvedBy"] for r in scrolled], ["13", "13"])
+                elif state == "failed":
+                    self.assertEqual(rows[-1]["retryOf"], "12")
+                    self.assertNotIn("resolvedBy", rows[0])
+                else:
+                    self.assertNotIn("retryOf", rows[-1])
+
+    def test_snapshot_suspends_recovery_for_stale_progress_stagnation_and_outage(self):
+        def running(stamp):
+            a, b = pair()
+            b.update(state="running", done=1, total=10, stamp=stamp)
+            del b["finished"]
+            return [a, b]
+
+        db = {}
+        with patch("collect.time.time", return_value=2000):
+            self.assertEqual(snapshot(dict(hosts=[HOST]), db, lambda _: running(1999))["jobs"][0]["recoveringBy"], "12")
+            aged = snapshot(dict(hosts=[HOST]), db, lambda _: running(500))["jobs"]
+            self.assertNotIn("recoveringBy", aged[0])
+            self.assertNotIn("retryOf", aged[1])
+        with patch("collect.time.time", return_value=2001):
+            snapshot(dict(hosts=[HOST]), db, lambda _: running(2000))
+            stale = snapshot(dict(hosts=[HOST]), db, lambda _: None)["jobs"]
+            self.assertTrue(stale[0]["_staleFailure"])
+            self.assertNotIn("recoveringBy", stale[0])
+            self.assertNotIn("recoveringFrom", stale[1])
+        stall_db = {}
+        for stamp in (2500, 3000, 3500):
+            with patch("collect.time.time", return_value=stamp + 1):
+                rows = snapshot(dict(hosts=[HOST]), stall_db, lambda _: running(stamp))["jobs"]
+        self.assertEqual(rows[1]["state"], "stalled")
+        self.assertNotIn("recoveringBy", rows[0])
+        self.assertNotIn("recoveringFrom", rows[1])
+
+
 class ExplicitRetryTests(unittest.TestCase):
     def test_attested_same_minute_renamed_retry_with_changed_command(self):
         rows, host, now = explicit_pair()
@@ -152,6 +212,59 @@ class ExplicitRetryTests(unittest.TestCase):
                          ("failed", "12", "11"))
         for private in ("/lab/work/model", "gate-batch-a", "commandKey", "_finish_lower", "_submit_upper"):
             self.assertNotIn(private, json.dumps([rows, cache]))
+
+    def test_active_attested_retry_requires_current_evidence_and_attested_order(self):
+        rows, host, now = explicit_pair()
+        rows[1]["state"] = "running"
+        del rows[1]["finished"], rows[1]["_finish_lower"]
+        healthy = deepcopy(rows)
+        identify(healthy, host, {}, now)
+        self.assertEqual(healthy[0]["recoveringBy"], "12")
+        self.assertEqual((healthy[1]["recoveringFrom"], healthy[1]["retryOf"]), ("11", "11"))
+        for change in (dict(state="paused"), dict(state="queued"), dict(state="stalled"),
+                       dict(start_hint=str(now + 1)), dict(submitted=now + 1)):
+            with self.subTest(change=change):
+                other = deepcopy(rows)
+                other[1].update(change)
+                identify(other, host, {}, now)
+                self.assertNotIn("recoveringBy", other[0])
+                self.assertNotIn("retryOf", other[1])
+
+    def test_attested_attempt_chain(self):
+        rows, host, _ = explicit_pair()
+        now = rows[1]["finished"] + 70
+        rows[1]["state"] = "failed"
+        rows.append(dict(rows[1], id="13", name="renamed_again", commandKey="third",
+                         submitted=now - 60, state="running"))
+        for key in ("finished", "_finish_lower", "_submit_upper", "_start_upper", "start_hint"):
+            rows[2].pop(key, None)
+        original = host["retryLinks"][0]
+        extra = dict(cwd=original["cwd"], unit=original["unit"],
+                     failed={k: original["retry"][k] for k in ("id", "name", "submitted")},
+                     retry={k: rows[2][k] for k in ("id", "name", "submitted")})
+        host["retryLinks"].append(extra)
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+            path.write_text(json.dumps(dict(hosts=[host])), encoding="utf-8")
+            self.assertEqual(load_config(path)["hosts"][0]["retryLinks"], host["retryLinks"])
+        active = deepcopy(rows)
+        identify(active, host, {}, now)
+        self.assertEqual([r.get("recoveringBy") for r in active], ["13", "13", None])
+        for removed, middle_stays_resolved in ((0, True), (1, False)):
+            with self.subTest(removed=removed), patch("collect.time.time", return_value=now):
+                terminal = deepcopy(rows)
+                terminal[2].update(state="completed", finished=now)
+                db = {}
+                live = snapshot(dict(hosts=[host]), db, lambda _: terminal)["jobs"]
+                self.assertEqual([row.get("resolvedBy") for row in live], ["13", "13", None])
+                modified = dict(host, retryLinks=[host["retryLinks"][1 - removed]])
+                stale = snapshot(dict(hosts=[modified]), db, lambda _: None)["jobs"]
+                self.assertNotIn("resolvedBy", stale[0])
+                self.assertEqual("resolvedBy" in stale[1], middle_stays_resolved)
+        rows[2].update(state="failed", finished=now)
+        identify(rows, host, {}, now)
+        self.assertEqual([r.get("retryOf") for r in rows], [None, "11", "12"])
+        self.assertTrue(all("recoveringBy" not in r and "resolvedBy" not in r for r in rows))
 
     def test_missing_or_conflicting_time_proof_preserves_failure(self):
         def no_exact(link, rows):

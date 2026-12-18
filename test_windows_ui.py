@@ -505,6 +505,114 @@ class WindowsUI(unittest.TestCase):
         self.assertNotIn("retry", details.job_notes.text())
         self.assertNotIn("verified", details.job_notes.text().lower())
 
+    def test_background_retry_presentation_tracks_current_state(self):
+        monitor = self.monitor()
+        now = time.time() - 10
+        old = {"host": "Orion", "id": "bg-first", "name": "sample", "state": "failed",
+               "submitted": now - 900, "recoveringBy": "bg-retry", "note": "Previous exit status 1"}
+        retry = dict(old, id="bg-retry", state="running", submitted=now - 600, recoveringBy=None,
+                     recoveringFrom=old["id"], retryOf=old["id"], eta=660, etaSource="live", progress=.5, note="")
+        monitor.snapshot = {"updated": now, "jobs": [old, retry], "errors": []}
+        details, floating = monitor.details, monitor.floating
+        for language, status, remaining_text, live, total, history in (
+                ("zh", "已恢复运行", "10 分钟", "实时进度", "1 项作业 · 0 项需关注", "查看失败记录"),
+                ("en", "Running after retry", "10 min", "Live progress", "1 jobs · 0 need attention", "View failed attempt")):
+            with self.subTest(language=language):
+                monitor.preferences.set("language", language)
+                monitor.preferences.set("theme", "dark" if language == "zh" else "light")
+                monitor.apply_preferences()
+                details.table.selectRow(0)
+                self.assertEqual(details.proxy.rowCount(), 1)
+                index = details.proxy.index(0, 0)
+                self.assertEqual(index.data(), status)
+                color = "#f3cc59" if language == "zh" else "#816500"
+                self.assertEqual(index.data(Qt.ItemDataRole.ForegroundRole).name(), color)
+                self.assertEqual(index.siblingAtColumn(4).data(), "bg-retry")
+                self.assertEqual(index.siblingAtColumn(5).data(), "50%")
+                self.assertEqual(index.siblingAtColumn(6).data(), remaining_text)
+                self.assertIn(live, details.job_metrics.text())
+                self.assertEqual([count.text() for _, count in details.metrics], ["1", "0", "0"])
+                self.assertEqual(floating.summary.property("fullText"), total)
+                float_status = floating.rows[0][2]
+                self.assertEqual(float_status.property("fullText"), f"Orion · {status} · {remaining_text} · 50%")
+                self.assertIn(color, float_status.styleSheet())
+                details.populate_history()
+                action, = details.history_menu.actions()
+                self.assertIn(history + " Orion / bg-first", action.text())
+                action.trigger()
+                monitor.render()
+                self.assertIn("bg-first", details.identity.text())
+                self.assertIn("Previous exit status 1", details.job_notes.text())
+
+        raw = monitor.with_failure_history(monitor.snapshot, for_alerts=True)["jobs"]
+        self.assertEqual(raw, [old, retry])
+        for retry_state in ("stale", "unknown", "failed", "queued"):
+            with self.subTest(retry_state=retry_state):
+                monitor.snapshot["jobs"] = [old, dict(retry, state=retry_state)]
+                monitor.render()
+                self.assertEqual(details.proxy.rowCount(), 2)
+                self.assertEqual(details.proxy.index(0, 0).data(), "Failed")
+                self.assertEqual(details.retry_history, {})
+                self.assertNotIn("Running after retry", floating.rows[0][2].property("fullText"))
+
+        for reason in ("stale_progress", "invalid_progress"):
+            with self.subTest(reason=reason):
+                monitor.snapshot["jobs"] = [old, dict(retry, eta=None, etaReason=reason)]
+                monitor.render()
+                self.assertEqual(details.proxy.rowCount(), 2)
+                self.assertEqual(details.retry_history, {})
+
+        monitor.snapshot["jobs"] = [old, retry]
+        with patch("windows_app.time.time", return_value=now + 3600):
+            monitor.render()
+        self.assertEqual(details.proxy.rowCount(), 2)
+        self.assertEqual(details.proxy.index(0, 0).data(), "Stale")
+        self.assertEqual(details.retry_history, {})
+
+        monitor.snapshot["jobs"] = [dict(old, recoveringBy=None, resolvedBy=retry["id"]),
+                                    dict(retry, state="completed", recoveringFrom=None)]
+        monitor.render()
+        details.search.setText("bg-first")
+        for row in range(details.proxy.rowCount()):
+            index = details.proxy.index(row, 0)
+            if index.siblingAtColumn(4).data() == "bg-first":
+                details.table.setCurrentIndex(index)
+                self.assertEqual(index.data(), "Resolved")
+                break
+        self.assertIn("Resolved by retry bg-retry", details.job_notes.text())
+
+    def test_group_retry_chain_keeps_sibling_failures_and_live_retry(self):
+        monitor = self.monitor()
+        monitor.preferences.set("language", "en")
+        monitor.apply_preferences()
+        now = time.time() - 10
+        snapshot = grouped_snapshot(now)
+        retry, first = snapshot["jobs"][0], snapshot["jobs"][3]
+        first["recoveringBy"] = retry["id"]
+        second = dict(first, id="107", retryOf=first["id"])
+        sibling = dict(first, id="108", unitIndex=6, recoveringBy=None)
+        retry.update(recoveringFrom=second["id"], retryOf=second["id"], unitIndex=first["unitIndex"])
+        snapshot["jobs"].extend((second, sibling))
+        monitor.snapshot = snapshot
+        monitor.render()
+
+        details, floating = monitor.details, monitor.floating
+        self.assertEqual(set(details.retry_history), {("Orion", first["id"]), ("Orion", second["id"])})
+        child = details.proxy.mapFromSource(details.model.index_for(("Orion", retry["id"])))
+        self.assertTrue(details.table.isExpanded(child.parent()))
+        self.assertTrue(details.model.index_for(("Orion", sibling["id"])).isValid())
+        self.assertTrue(details.model.index_for(("Other", retry["id"])).isValid())
+        self.assertEqual([count.text() for _, count in details.metrics], ["3", "2", "2"])
+        self.assertEqual(floating.summary.property("fullText"), "7 jobs · 2 need attention")
+        summary = floating.rows[0][4]
+        self.assertIn("1 queued · 1 failed", summary.text())
+        self.assertIn("Unit #1 · Running after retry · WRF 37% · ETA 11 min", summary.toolTip())
+
+        first["retryOf"] = second["id"]
+        monitor.render()
+        self.assertEqual(details.retry_history, {})
+        self.assertEqual([count.text() for _, count in details.metrics], ["3", "2", "4"])
+
     def test_shared_alert_observation_routes_native_and_bark_independently(self):
         monitor = self.monitor()
         monitor.preferences.set("language", "en")

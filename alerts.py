@@ -124,6 +124,51 @@ def _notice(entries, parent, grouped, zh):
             "level": "warning" if WARNINGS & counts.keys() else "info"}
 
 
+def _retry_notices(jobs, counts, old_rows, updated):
+    """Find superseded failures and fresh retries that ended between polls."""
+    index = {(j["host"], j["id"]): j for j in jobs if counts[j["host"], j["id"]] == 1}
+    superseded, fresh = set(), set()
+    for key, job in index.items():
+        host, identifier = key
+        original = job.get("retryOf")
+        if not _text(original) or original == identifier:
+            continue
+        source = index.get((host, original))
+        if not source or source.get("state") != "failed":
+            continue
+        if (job.get("state") == "running" and job.get("recoveringFrom") == original
+                and source.get("recoveringBy") == identifier):
+            while source and source.get("state") == "failed" and source.get("recoveringBy") == identifier:
+                ancestor = (host, source["id"])
+                if ancestor in superseded:
+                    break
+                superseded.add(ancestor)
+                parent = source.get("retryOf")
+                source = index.get((host, parent)) if _text(parent) else None
+        elif job.get("state") == "failed":
+            # Several attempts may have started and failed between polls.
+            # Follow the validated chain back to a known attempt, then only
+            # announce the latest failure. Never use a name as identity.
+            finished = (job.get("retryFailureAt", job.get("stamp"))
+                        if identifier.startswith("bg-") else job.get("finished"))
+            ancestors = set()
+            while source and source.get("state") == "failed" and _number(finished):
+                ancestor = (host, source["id"])
+                if ancestor in ancestors or ancestor == key:
+                    break
+                ancestors.add(ancestor)
+                previous = old_rows.get(_token(*ancestor))
+                if previous and previous.get("signature") == _signature(source, updated):
+                    if (previous.get("signature") and previous["seen"] < finished <= updated + 60
+                            and updated - previous["seen"] <= MAX_SNAPSHOT_AGE):
+                        fresh.add(key)
+                        superseded.update(ancestors)
+                    break
+                parent = source.get("retryOf")
+                source = index.get((host, parent)) if _text(parent) else None
+    return superseded, fresh
+
+
 def _observe(request):
     snapshot = request.get("snapshot")
     previous = request.get("previous")
@@ -153,6 +198,7 @@ def _observe(request):
     identifiable = [job for job in jobs if isinstance(job, dict)
                     and _text(job.get("host")) and _text(job.get("id"))]
     counts = Counter((job["host"], job["id"]) for job in identifiable)
+    superseded, fresh_retries = _retry_notices(identifiable, counts, old_rows, updated)
     parents = {_token(job["host"], job["id"]): job for job in identifiable
                if job.get("role") == "group" and counts[job["host"], job["id"]] == 1}
     rows, batches = {key: dict(row, present=False) for key, row in old_rows.items()}, defaultdict(list)
@@ -210,14 +256,22 @@ def _observe(request):
             rows[key]["finish"] = old["finish"]
             rows[key]["failureStart"] = old.get("failureStart")
         pending = (events & active) - seen if old else set()
+        retry_key = (host, identifier)
+        if (retry_key in fresh_retries and "failed" in events and "failed" in active
+                and "failed" not in seen):
+            pending.add("failed")
+        if retry_key in superseded:
+            pending.discard("failed")
         # Keep recording transitions even for a locally dismissed attempt so
         # restoring it will not replay the warning. Never mute its siblings.
         if state == "failed" and job.get("locallyHandled") is True:
             pending.clear()
-        if pending and not old.get("present", True):
+        if pending and old and not old.get("present", True):
             # A scheduler can briefly omit a job before its accounting row appears.
             finished = job.get("finished")
-            if ("failed" in seen and "resolved" in pending and state == "failed"
+            if retry_key in fresh_retries:
+                pending &= {"failed"}
+            elif ("failed" in seen and "resolved" in pending and state == "failed"
                     and updated - old["seen"] <= ACCOUNTING_GRACE):
                 pending &= {"resolved"}
             elif (start and old.get("start") == start and not seen & {"completed", "failed", "resolved"}
@@ -229,8 +283,24 @@ def _observe(request):
         if pending:
             grouped = bool(parent or job.get("role") == "group")
             batches[(parent or key, grouped)].append((job, pending))
-    notices = [_notice(entries, parents.get(key, {}), grouped, zh)
-               for (key, grouped), entries in batches.items()]
+    # Multiple historical failures may resolve through the same successful
+    # attempt. Keep one recovery notice and avoid a second completion ping.
+    resolutions = set()
+    for entries in batches.values():
+        for job, pending in entries:
+            if "resolved" in pending and job["state"] == "failed":
+                target = (job["host"], job["resolvedBy"])
+                if target in resolutions:
+                    pending.discard("resolved")
+                resolutions.add(target)
+    notices = []
+    for (key, grouped), entries in batches.items():
+        for job, pending in entries:
+            if (job["host"], job["id"]) in resolutions:
+                pending.discard("completed")
+        changes = [(job, pending) for job, pending in entries if pending]
+        if changes:
+            notices.append(_notice(changes, parents.get(key, {}), grouped, zh))
     if len(notices) > MAX_NOTICES:
         overflow = notices[MAX_NOTICES - 1:]
         notices = notices[:MAX_NOTICES - 1] + [{

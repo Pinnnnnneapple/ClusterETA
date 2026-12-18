@@ -101,6 +101,21 @@ class PredictTest(unittest.TestCase):
         self.assertNotIn("eta", self.poll(9, elapsed=100, workload="sweep-A", resources="4 cores"))
         self.assertNotIn("eta", self.poll(10, elapsed=900, **comparable))
 
+    def test_eta_history_does_not_prove_retry_health(self):
+        from identity import clear_unhealthy_recovery
+        common = dict(workload="model", resources="small")
+        for index in range(3):
+            self.poll(index, id=str(index), state="completed", elapsed=1000, **common)
+        for stamp in (None, self.start - FRESH_SECONDS):
+            new = self.poll(10, done=1, total=2, stamp=stamp, elapsed=20,
+                            retryOf="9", recoveringFrom="9", **common)
+            old = dict(id="9", state="failed", recoveringBy=new["id"])
+            self.assertEqual(new["etaSource"], "history")
+            clear_unhealthy_recovery([old, new])
+            self.assertNotIn("recoveringBy", old)
+            self.assertNotIn("recoveringFrom", new)
+            self.assertNotIn("_unhealthyRetry", new)
+
     def test_unverified_counters_do_not_create_rate_or_stall(self):
         for offset in (0, STALL_SECONDS, 2 * STALL_SECONDS):
             job = self.poll(offset, done=8, total=20)

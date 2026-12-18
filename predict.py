@@ -228,6 +228,10 @@ def _enrich_job(job, run, successful, now):
         elif note is not None:
             reason = "invalid_progress"
 
+    # A useful historical estimate is not evidence of healthy live progress.
+    if job.get("recoveringFrom") and reason in ("invalid_progress", "stale_progress"):
+        job["_unhealthyRetry"] = True
+
     if wrf and (note or not has_progress):
         _reset_progress(run)
 

@@ -2,6 +2,7 @@ import contextlib
 import hashlib
 import io
 import json
+import os
 import subprocess
 import tempfile
 import unittest
@@ -10,6 +11,7 @@ from pathlib import Path
 from unittest.mock import Mock, patch
 
 import collect
+import sources
 from settings import ConfigError, load_config
 
 
@@ -64,6 +66,141 @@ class BackgroundConfigTests(unittest.TestCase):
             self.assertNotIn("private", str(raised.exception))
         with self.assertRaisesRegex(ConfigError, "id must be unique"):
             self.load(dict(hosts=[host()], backgroundTasks=[task()]))
+
+
+    def test_retry_must_reference_earlier_task_on_same_host(self):
+        original = task(retryUnit="run-1")
+        retry = task("retry", retryOf="oct", retryUnit="run-1", file="~/retry.json")
+        retry["expected"].update(started_utc="2030-10-01T01:00:00Z", pid=322)
+        same_host = dict(hosts=[host(backgroundTasks=[original, retry])])
+        self.assertEqual(self.load(same_host)[0]["hosts"][0]["backgroundTasks"][1]["retryOf"], "oct")
+        for change, error in ((dict(retryOf="missing"), "same list"),
+                              (dict(retryUnit="run-2"), "retryUnit"),
+                              (dict(expected=original["expected"]), "earlier launch")):
+            with self.subTest(change=change), self.assertRaisesRegex(ConfigError, error):
+                self.load(dict(hosts=[host(backgroundTasks=[original, dict(retry, **change)])]))
+
+
+class LinkedBackgroundTests(unittest.TestCase):
+    def setUp(self):
+        self.tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(self.tmp.cleanup)
+        self.directory = Path(self.tmp.name)
+        self.started = datetime(2030, 10, 1, tzinfo=timezone.utc).timestamp()
+        self.now = self.started + 180
+        self.old = self.spec("old", self.started, 321, "a")
+        self.new = self.spec("new", self.started + 60, 322, "b", retryOf="old")
+        self.third = self.spec("third", self.started + 120, 323, "c", retryOf="new")
+        self.write(self.old, self.started + 35, status="failed")
+        self.exit(self.old, self.started + 40, 1)
+        self.write(self.new, self.started + 70)
+        self.db = {}
+
+    @staticmethod
+    def timestamp(stamp):
+        return datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z")
+
+    def spec(self, identifier, start, pid, digest, **kwargs):
+        return task(identifier, project="Sample", retryUnit="batch-01",
+                    file=str(self.directory / f"{identifier}.json"),
+                    exitFile=str(self.directory / f"{identifier}.exit"),
+                    expected=dict(host="sample-node", pid=pid, started_utc=self.timestamp(start),
+                                  package_sha256=digest * 64, input_sha256="f" * 64), **kwargs)
+
+    def write(self, spec, stamp, status="running", done=4, **fields):
+        receipt = dict(spec["expected"], updated_utc=self.timestamp(stamp), status=status,
+                       phase="work", done=done, total=spec["total"])
+        Path(spec["file"]).write_text(json.dumps(dict(receipt, **fields)), encoding="utf-8")
+
+    @staticmethod
+    def exit(spec, stamp, code):
+        path = Path(spec["exitFile"])
+        path.write_text(json.dumps(dict(spec["expected"], exit_code=code)), encoding="utf-8")
+        os.utime(path, (stamp, stamp))
+
+    def snapshot(self, *tasks, live=True, remote=False):
+        with patch.object(collect.time, "time", return_value=self.now), \
+                patch.object(sources.socket, "gethostname", return_value="sample-node"), \
+                patch.object(sources, "_background_live", return_value=live):
+            if remote:
+                def fetch(spec):
+                    return dict(scheduler=[], background=sources.background_rows(spec))
+                jobs = collect.snapshot(dict(hosts=[host(backgroundTasks=tasks)]), self.db, fetch)["jobs"]
+            else:
+                jobs = collect.snapshot(dict(hosts=[], backgroundTasks=tasks), self.db)["jobs"]
+        return jobs
+
+    def test_running_failure_and_success_keep_raw_original_state(self):
+        for remote in (False, True):
+            with self.subTest(remote=remote):
+                original, active = self.snapshot(self.old, self.new, remote=remote)
+                self.assertEqual((original["state"], original["recoveringBy"]), ("failed", "bg-new"))
+                self.assertEqual((active["state"], active["recoveringFrom"], active["retryOf"]),
+                                 ("running", "bg-old", "bg-old"))
+        original, stopped = self.snapshot(self.old, self.new, live=False)
+        self.assertNotIn("recoveringBy", original)
+        self.assertNotIn("retryOf", stopped)
+        self.exit(self.new, self.started + 100, 7)
+        original, failed = self.snapshot(self.old, self.new)
+        self.assertNotIn("recoveringBy", original)
+        self.assertEqual((failed["state"], failed["retryOf"], failed["retryFailureAt"], failed["stamp"]),
+                         ("failed", "bg-old", self.started + 100, self.started + 70))
+        Path(self.new["exitFile"]).unlink()
+        self.write(self.new, self.started + 150, status="success", done=self.new["total"])
+        original, partial = self.snapshot(self.old, self.new)
+        self.assertNotIn("resolvedBy", original)
+        self.assertNotIn("retryOf", partial)
+        self.exit(self.new, self.started + 145, 0)
+        self.assertNotIn("resolvedBy", self.snapshot(self.old, self.new)[0])
+        self.exit(self.new, self.started + 155, 0)
+        original, completed = self.snapshot(self.old, self.new)
+        self.assertEqual((original["state"], original["resolvedBy"], completed["retryOf"]),
+                         ("failed", "bg-new", "bg-old"))
+        self.assertNotIn("recoveringBy", original)
+        self.assertNotIn("retryCompletionVerified", completed)
+
+    def test_background_chain_and_ambiguous_or_mismatched_evidence(self):
+        self.exit(self.new, self.started + 100, 9)
+        self.write(self.third, self.started + 130)
+        first, second, third = self.snapshot(self.old, self.new, self.third)
+        self.assertEqual((first["recoveringBy"], second["recoveringBy"], third["recoveringFrom"]),
+                         ("bg-third", "bg-third", "bg-new"))
+        fork = self.spec("fork", self.started + 145, 325, "c", retryOf="new")
+        self.write(fork, self.started + 150)
+        first, second, third, forked = self.snapshot(self.old, self.new, self.third, fork)
+        for row in (first, second, third, forked):
+            self.assertNotIn("recoveringBy", row)
+            self.assertNotIn("recoveringFrom", row)
+        for changes in (dict(project="Other"), dict(total=9), dict(unit="帧"), dict(stallSeconds=40),
+                        dict(file=self.new["file"]), dict(retryUnit="different"),
+                        dict(expected=dict(self.third["expected"], input_sha256="0" * 64))):
+            with self.subTest(changes=changes):
+                candidate = dict(self.third, **changes)
+                if "file" not in changes:
+                    self.write(candidate, self.started + 130)
+                rows = self.snapshot(self.old, self.new, candidate)
+                self.assertFalse(any("recoveringBy" in row for row in rows))
+                self.assertNotIn("retryOf", rows[-1])
+
+    def test_recovery_expires_at_stall_boundary(self):
+        self.new["stallSeconds"] = 100
+        self.now = self.started + 170
+        old, retry = self.snapshot(self.old, self.new)
+        self.assertNotIn("recoveringBy", old)
+        self.assertNotIn("recoveringFrom", retry)
+
+    def test_recovery_disappears_at_flat_progress_and_stale_receipt(self):
+        self.new["stallSeconds"] = 100
+        for seconds in (80, 140, 195):
+            self.now = self.started + seconds + 1
+            self.write(self.new, self.started + seconds)
+            original, retry = self.snapshot(self.old, self.new)
+        self.assertEqual(retry["state"], "stalled")
+        self.assertNotIn("recoveringBy", original)
+        self.now += 120
+        original, retry = self.snapshot(self.old, self.new)
+        self.assertEqual(retry["state"], "stalled")
+        self.assertNotIn("recoveringBy", original)
 
 
 class BackgroundSnapshotTests(unittest.TestCase):

@@ -16,6 +16,23 @@ import probe
 
 
 class SchedulerTests(unittest.TestCase):
+    def test_same_minute_running_retry_start_bounds(self):
+        from identity import identify
+        rows = probe._lsf_jobs(
+            "11|-|EXIT|Dec 15 09:30 2024|Dec 15 09:32 2024|42|8|/lab/work|sim|Dec 15 09:36 2024|model 1\n"
+            "12|-|RUN|Dec 15 09:36 2024|Dec 15 09:36 2024|42|1|/lab/work|sim2|-|model 2", extended=True)
+        old, new = rows
+        for row in rows:
+            row["host"] = "lab"
+        minute = new["submitted"]
+        link = dict(unit="example", cwd="/lab/work",
+                    failed=dict(id="11", name="sim", submitted=old["submitted"], finishedExact=minute + 16),
+                    retry=dict(id="12", name="sim2", submitted=minute, submittedExact=minute + 34))
+        identify(rows, dict(name="lab", scheduler="lsf", retryLinks=[link]), {}, minute + 45)
+        self.assertEqual(old["recoveringBy"], "12")
+        self.assertEqual(new["recoveringFrom"], "11")
+        self.assertNotIn("_start_upper", new)
+
     def test_lsf_arrays_elapsed_and_terminal(self):
         output = """\
 123|1|RUN|Dec 15 09:00|Dec 15 11:00|420|16|/work/example|wrf member [1]

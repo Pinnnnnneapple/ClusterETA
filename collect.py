@@ -16,14 +16,18 @@ from collections import Counter
 from contextlib import contextmanager
 from pathlib import Path
 
-from identity import identify, invalidate_explicit_retry_cache, label as label_job, link_groups
+from identity import (
+    apply_retry_links, clear_unhealthy_recovery, identify, invalidate_explicit_retry_cache,
+    label as label_job, link_groups,
+)
 from predict import (
     MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, RUN_RETENTION_SECONDS, clear_eta, enrich, no_eta,
     reset_wrf_samples, set_eta,
 )
 from settings import ConfigError, LOCAL_BACKGROUND_HOST, data_dir, load_config, valid_target
 from sources import (
-    _background_attempt, _background_binding, _background_hash, _background_verifier, background_rows,
+    _background_attempt, _background_binding, _background_hash, _background_verifier,
+    _background_work_fields, _matches, _strong_background_work, background_rows,
 )
 
 ROOT = Path(__file__).resolve().parent
@@ -441,6 +445,72 @@ def _verified_background_recovery(task, tasks, evidence, observations, now):
                for row in (evidence, checked) for key in ("done", "total"))
 
 
+def _same_background_work(old, new):
+    old_work = _background_work_fields(old["expected"])
+    new_work = _background_work_fields(new["expected"])
+    unit = old.get("retryUnit")
+    if unit or new.get("retryUnit"):
+        if not isinstance(unit, str) or not unit.strip() or unit != new.get("retryUnit"):
+            return False
+        return all(_matches(old_work, {key: value}) or (
+            key == "package_sha256" and _background_hash(value) and _background_hash(old_work[key]))
+            for key, value in new_work.items() if key in old_work)
+    return (_strong_background_work(old_work) and old_work.keys() == new_work.keys()
+            and _matches(new_work, old_work))
+
+
+def _background_retry_pair(old_task, new_task, old, new, observations, history, now):
+    old_expected, new_expected = old_task.get("expected"), new_task.get("expected")
+    old_start, new_start = _background_binding(old_expected), _background_binding(new_expected)
+    if (old_start is None or new_start is None or old["state"] != "failed"
+            or old_expected["host"] != new_expected["host"] or old_expected["pid"] == new_expected["pid"]
+            or old.get("attempt") != _background_attempt(old_expected)
+            or new.get("attempt") != _background_attempt(new_expected)
+            or not old.get("notifyProject") or old["notifyProject"] != new.get("notifyProject")
+            or old.get("unit") != new.get("unit") or old.get("total") != new.get("total")
+            or old_task.get("total") != new_task.get("total")
+            or not _same_background_work(old_task, new_task)):
+        return False
+    paths = [os.path.normcase(os.path.normpath(spec[key])) for spec in (old_task, new_task)
+             for key in ("file", "exitFile") if key in spec]
+    if len(paths) != len(set(paths)):
+        return False
+    old_evidence = observations[old["id"]]
+    new_evidence = observations[new["id"]]
+    failure = old_evidence.get("retryFailureAt")
+    stamp = new.get("stamp")
+    if (type(failure) not in (int, float) or type(stamp) not in (int, float)
+            or not old_start <= old.get("stamp", 0) <= failure < new_start <= stamp <= now):
+        return False
+    if old_task.get("total") is not None and old.get("total") != old_task["total"]:
+        return False
+    if new["state"] == "failed":
+        end = new_evidence.get("retryFailureAt")
+        return type(end) in (int, float) and stamp <= end <= now
+    if new["state"] == "completed":
+        return new_evidence.get("retryCompletionVerified") is True
+    return (new["state"] == "running" and now - stamp < new_task.get("stallSeconds", 900)
+            and new.get("etaReason") not in {"stale_progress", "invalid_progress"}
+            and ("done" not in new or new["done"] >= history[new["id"]].get("peak", -1)))
+
+
+def _link_background_retries(tasks, jobs, observations, history, now):
+    ids = Counter(task["id"] for task in tasks)
+    by_id = {task["id"]: (task, row) for task, row in zip(tasks, jobs) if ids[task["id"]] == 1}
+    claims = Counter(task["retryOf"] for task in tasks if isinstance(task.get("retryOf"), str))
+    pairs = []
+    for task, row in zip(tasks, jobs):
+        parent = task.get("retryOf")
+        if not isinstance(parent, str) or parent not in by_id or claims[parent] != 1 or task["id"] not in by_id:
+            continue
+        old_task, old = by_id[parent]
+        if _background_retry_pair(old_task, task, old, row, observations, history, now):
+            if row["state"] == "failed":
+                row["retryFailureAt"] = observations[row["id"]]["retryFailureAt"]
+            pairs.append((old, row))
+    apply_retry_links(pairs)
+
+
 def background_snapshot(rows, host, cache, now):
     tasks = host.get("backgroundTasks", [])
     known = {"bg-" + task["id"] for task in tasks}
@@ -492,6 +562,7 @@ def background_snapshot(rows, host, cache, now):
             row["notifyOriginalAttempt"] = _background_attempt(task["expected"])
         background_forecast(row, history.setdefault(identifier, {}), now, task.get("stallSeconds", 900))
         jobs.append(row)
+    _link_background_retries(tasks, jobs, observations, history, now)
     return jobs
 
 
@@ -523,10 +594,14 @@ def snapshot(config, db, fetch=remote):
                             raise ValueError(field)
                     if row["name"] in h.get("workloads", {}):
                         row["workload"] = h["workloads"][row["name"]]
-                retry_cache = {field: cache[field] for field in ("resolutions", "explicitResolutions")
+                retry_cache = {field: cache[field]
+                               for field in ("resolutions", "explicitResolutions", "explicitLinkIds")
                                if field in cache}
                 identify(rows, h, retry_cache, now)
                 link_groups(rows, h)
+                for row in rows:
+                    if row.get("recoveringFrom") and row.get("cycleReadInvalid"):
+                        row["_unhealthyRetry"] = True
                 forecast_rows = [r for r in rows if r.get("role") not in {"group", "controller"}]
                 notes = [r.get("note") for r in rows]
                 history = copy.deepcopy(cache.get("history", {}))
@@ -572,6 +647,7 @@ def snapshot(config, db, fetch=remote):
                         low, high = r["eta_spread"]
                         interval = "范围 %d–%d 分钟" % (low // 60, (high + 59) // 60)
                         r["note"] = r["note"] + " · " + interval if r.get("note") else interval
+                clear_unhealthy_recovery(rows)
                 cache.update(retry_cache, rows=rows, stamp=now, history=history)
                 jobs.extend(rows)
             except Exception as exc:
@@ -584,6 +660,9 @@ def snapshot(config, db, fetch=remote):
                 for row in cache.get("rows", []):
                     old = time.strftime("%m-%d %H:%M", time.localtime(cache["stamp"]))
                     stale = dict(row, state="stale", note="上次更新 " + old)
+                    stale.pop("recoveringBy", None)
+                    if stale.pop("recoveringFrom", None):
+                        stale.pop("retryOf", None)
                     if row.get("state") == "failed":
                         stale["_staleFailure"] = True
                     no_eta(stale)

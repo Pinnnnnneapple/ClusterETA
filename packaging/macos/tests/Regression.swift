@@ -65,6 +65,7 @@ extension AppDelegate {
         Task {
             do {
                 try await checkHistory()
+                try await checkRetries()
                 await AppDelegate().checkWindows()
                 exit(0)
             } catch {
@@ -73,6 +74,124 @@ extension AppDelegate {
             }
         }
         app.run()
+    }
+
+    @MainActor static func checkRetries() async throws {
+        let fixture = URL(fileURLWithPath: fixturePath!)
+        let original = try Data(contentsOf: fixture)
+        defer { try? original.write(to: fixture) }
+        var snapshot = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        let fixtureJobs = snapshot["jobs"] as! [[String: Any]]
+        let group = fixtureJobs[0], sibling = fixtureJobs[2]
+        var oldest = fixtureJobs[1]
+        oldest["id"] = "bg-original"
+        oldest["attempt"] = "initial"
+        oldest["recoveringBy"] = "bg-current"
+        var previous = oldest
+        previous["id"] = "bg-intermediate"
+        previous["attempt"] = "retry-1"
+        previous["retryOf"] = "bg-original"
+        var current = previous
+        current["id"] = "bg-current"
+        current["attempt"] = "retry-2"
+        current["state"] = "running"
+        current["finished"] = nil
+        current["recoveringBy"] = nil
+        current["recoveringFrom"] = "bg-intermediate"
+        current["retryOf"] = "bg-intermediate"
+        current["progress"] = 0.42
+        current["eta"] = 600
+        current["etaSource"] = "live"
+        let monitor = Monitor(isDemo: false)
+
+        func refresh(_ jobs: [[String: Any]]) async throws {
+            snapshot["jobs"] = jobs
+            try JSONSerialization.data(withJSONObject: snapshot).write(to: fixture)
+            monitor.refresh()
+            while monitor.collecting { await Task.yield() }
+        }
+
+        try await refresh([group, oldest, previous, current, sibling])
+        let chain = Set(["bg-original", "bg-intermediate"])
+        precondition(Set(monitor.recoveringFailures.map(\.id)) == chain)
+        precondition(monitor.recoveringFailures.allSatisfy { $0.state == "failed" && $0.status == .failed })
+        precondition(!monitor.jobs.contains { chain.contains($0.id) })
+        precondition(monitor.count { $0 == .running } == 1 && monitor.attentionCount == 1)
+        let section = monitor.compactJobs.first { $0.job.id == "@campaign" }!
+        precondition(section.runningCount == 1 && section.alertCount == 1)
+        precondition(Set(section.children.map(\.id)) == Set(["bg-current", "11_02"]))
+        let retry = section.runningRetries.first!
+        precondition(retry.status == .running && Filter.active.includes(retry) && !Filter.attention.includes(retry))
+        precondition(retry.fraction == 0.42 && retry.remainingSeconds == 600 && retry.etaSource == "live")
+        precondition(retry.stateLabel == tr("已恢复运行", "Running again"))
+        precondition(!retry.markedStale().isRunningRetry && retry.markedStale().remainingSeconds == nil)
+        precondition(!monitor.canManageFailure(monitor.recoveringFailures[0]))
+
+        let recoveryRows = [group, oldest, previous, current, sibling]
+        for offset in [-1801.0, 60.0] {
+            snapshot["updated"] = Date().timeIntervalSince1970 + offset
+            try await refresh(recoveryRows)
+            precondition(monitor.recoveringFailures.isEmpty && !monitor.jobs.contains(where: \.isRunningRetry))
+            precondition(monitor.attentionCount == 3)
+        }
+
+        let nearExpiry = Date().timeIntervalSince1970 - 1799
+        snapshot["updated"] = nearExpiry
+        try await refresh(recoveryRows)
+        precondition(monitor.jobs.contains(where: \.isRunningRetry))
+        var expiryChanges = 0
+        monitor.didChange = { expiryChanges += 1 }
+        try await Task.sleep(for: .milliseconds(1250))
+        precondition(expiryChanges == 1 && monitor.snapshot?.updated == nearExpiry && !monitor.collecting)
+        precondition(monitor.recoveringFailures.isEmpty && !monitor.jobs.contains(where: \.isRunningRetry))
+        precondition(monitor.attentionCount == 3)
+        monitor.didChange = nil
+        snapshot["updated"] = Date().timeIntervalSince1970
+
+        for state in ["stale", "unknown", "failed", "stalled", "queued"] {
+            var changed = current
+            changed["state"] = state
+            try await refresh([group, oldest, previous, changed, sibling])
+            precondition(monitor.recoveringFailures.isEmpty && !monitor.jobs.contains(where: \.isRunningRetry))
+            precondition(monitor.jobs.count { chain.contains($0.id) && $0.requiresAttention } == 2)
+            if state == "failed" {
+                precondition(monitor.jobs.contains { $0.id == "bg-current" && $0.status == .failed && $0.retryOf == "bg-intermediate" })
+            }
+        }
+
+        for reason in ["stale_progress", "invalid_progress"] {
+            var unverified = current
+            unverified["etaReason"] = reason
+            unverified["eta"] = nil
+            try await refresh([group, oldest, previous, unverified, sibling])
+            precondition(monitor.recoveringFailures.isEmpty && !monitor.jobs.contains(where: \.isRunningRetry))
+            precondition(monitor.count { $0 == .running } == 1 && monitor.attentionCount == 3)
+        }
+
+        var otherHost = current
+        otherHost["host"] = "other-host"
+        for rows in [[group, previous, otherHost], [group, current], [group, previous, current, current]] {
+            try await refresh(rows)
+            precondition(monitor.recoveringFailures.isEmpty && !monitor.jobs.contains(where: \.isRunningRetry))
+        }
+
+        previous["recoveringBy"] = nil
+        previous["resolvedBy"] = "bg-current"
+        current["recoveringFrom"] = nil
+        current["state"] = "completed"
+        var verified = previous
+        verified["id"] = "bg-verification-primary"
+        verified["state"] = "resolved"
+        try await refresh([group, previous, current, verified, sibling])
+        let completedRetry = monitor.jobs.first { $0.id == "bg-current" }!
+        let resolvedFailure = monitor.jobs.first { $0.id == "bg-intermediate" }!
+        let verifiedFailure = monitor.jobs.first { $0.id == "bg-verification-primary" }!
+        precondition(completedRetry.status == .completed && completedRetry.retryOf == resolvedFailure.id)
+        precondition(resolvedFailure.status == .resolved
+                     && resolvedFailure.resolutionLabel == tr("成功补跑", "Resolved by retry"))
+        precondition(verifiedFailure.status == .resolved && verifiedFailure.resolutionLabel == tr("验收任务", "Verified by"))
+        precondition(monitor.attentionCount == 1 && monitor.count { $0 == .completed } == 1)
+        print("PASS retry chain, compact progress, expired and future snapshots, stale and failed retry, and completed resolution")
     }
 
     @MainActor static func checkHistory() async throws {

@@ -106,9 +106,9 @@ jobs:
           cd release
           sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
           cat > notes.txt <<'NOTES'
-          Right-click a failed job to mark it handled or remove it from the list. Restore it from local history. Confirmed retries clear the original warning, including explicitly linked renamed jobs. The Mac menu scrolls on small displays. Desktop windows stay within the available screen area.
+          A verified running retry now appears in yellow with its current progress and ETA. The original failure is folded away while recovery is healthy. A new failure turns red and can alert again. Supports linked scheduler jobs and separately registered background attempts.
 
-          右键点击失败作业可标记为已处理或从列表移除，也可以从本机历史记录恢复。已确认的补跑会解除原告警，支持明确关联改名作业。Mac 菜单小窗支持滚动，桌面窗口会根据屏幕可用范围调整位置。
+          已确认正常续跑时，Mac 和 Windows 会用黄色显示「已恢复运行」，保留当前进度和剩余时间，自动折叠旧失败。续跑再次失败时重新标红，并按通知设置提醒。支持集群作业和单独登记的后台续跑。
 
           macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
           Windows 10/11 x64. SSH access to your cluster is required for live monitoring.

@@ -36,6 +36,8 @@ def display(data, now):
         state = j["state"]
         if state == "failed" and j.get("resolvedBy"):
             state = "resolved"
+        elif state == "failed" and j.get("recoveringBy"):
+            state = "recovering"
         if not 0 <= age <= 1800:
             state = "stale"
         percent = j.get("progress")
@@ -47,6 +49,10 @@ def display(data, now):
         label = " / ".join(filter(None, [j.get("project"), j.get("purpose") or j["name"]]))
         if j.get("resolvedBy") and not (state == "stale" and j["id"].startswith("bg-") and j["resolvedBy"].startswith("bg-")):
             label += " -> " + j["resolvedBy"]
+        if state == "recovering":
+            label += " -> " + j["recoveringBy"]
+        elif state == "running" and j.get("recoveringFrom"):
+            label += " (resumed)"
         key = j["host"] + "/" + j["id"]
         # Never render terminal control characters from scheduler text.
         print("".join(c if c.isprintable() else " " for c in

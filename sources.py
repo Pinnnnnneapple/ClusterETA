@@ -119,7 +119,7 @@ def _background_verifier(primary, tasks):
         return None
     candidates = []
     for task in tasks:
-        if not isinstance(task, dict) or task.get("id") == primary.get("id"):
+        if not isinstance(task, dict) or task.get("id") == primary.get("id") or task.get("retryOf"):
             continue
         if task.get("manifest") != manifest or type(task.get("total")) is not int or task["total"] != total:
             continue
@@ -311,6 +311,7 @@ def _read_background(spec, row, now, tasks):
     row.update(stamp=stamp, attempt=_background_attempt(receipt))
     status, phase = receipt.get("status"), receipt.get("phase")
     code, failure, exit_record = None, None, None
+    exit_invalid = False
     if status in ("failed", "error") or phase == "failed":
         note = "后台任务报告失败"
         error = receipt.get("error")
@@ -323,15 +324,22 @@ def _read_background(spec, row, now, tasks):
         if original_exit is None or original_exit[0] == 0 or original_exit[1] >= started:
             return
         failure = original_exit[1]
-    elif spec.get("exitFile"):
-        exit_record = _background_exit(spec["exitFile"], receipt, started, now)
+    if verifier is None and spec.get("exitFile"):
+        try:
+            exit_record = _background_exit(spec["exitFile"], receipt, started, now)
+        except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
+            if row["state"] != "failed":
+                raise
+            exit_invalid = True
         if exit_record is not None:
             code = exit_record[0]
-        if code is not None and code != 0:
+        if code is not None and code != 0 and row["state"] != "failed":
             row.update(state="failed", note="后台任务以非零状态退出")
 
     row.update(_background_counts(receipt, spec.get("total")))
     if row["state"] == "failed":
+        if not exit_invalid and code != 0:
+            row["retryFailureAt"] = max(stamp, exit_record[1]) if exit_record else stamp
         return
     if status in ("complete", "completed", "success", "succeeded"):
         if row.get("done") != row.get("total"):
@@ -349,6 +357,8 @@ def _read_background(spec, row, now, tasks):
             row["note"] = "缺少完成计数或本次成功退出的凭据"
             return
         row.update(state="completed", note="后台任务完成凭据已核实")
+        if not spec.get("exitFile") or (code == 0 and exit_record[1] >= stamp):
+            row["retryCompletionVerified"] = True
         if spec.get("manifest"):
             return dict(row=row, receipt=receipt, started=started, digest=digest, exit=exit_record,
                         failure=failure, verifier=verifier)

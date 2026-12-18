@@ -161,6 +161,58 @@ class TransitionTests(unittest.TestCase):
         disabled = observe([risk, long_queue], baseline["previous"], updated=NOW + 1)
         self.assertEqual([notice["body"] for notice in disabled["notices"]], ["May time out"])
 
+    def test_healthy_retry_hides_only_original_and_refailure_notifies_once(self):
+        for prefix in ("", "bg-"):
+            first = job(prefix + "a", attempt="a")
+            active = job(prefix + "b", retryOf=first["id"], recoveringFrom=first["id"], attempt="b")
+            failed = dict(first, state="failed", recoveringBy=active["id"])
+            retry = dict(active, state="failed", finished=NOW + 10, stamp=NOW + 10)
+            del retry["recoveringFrom"]
+            original = dict(first, state="failed")
+            before = observe([first])
+            live = observe([failed, active], before["previous"], updated=NOW + 1)
+            self.assertFalse(live["notices"])
+            self.assertFalse(observe([original, retry])["notices"])
+            for prior in (before, live, observe([original])):
+                after = observe([original, retry], prior["previous"], updated=NOW + 10)
+                self.assertEqual(len(after["notices"]), 1)
+                self.assertEqual(after["notices"][0]["level"], "warning")
+                self.assertFalse(observe([original, retry], after["previous"], updated=NOW + 12)["notices"])
+            stale = dict(retry, finished=NOW - 10, stamp=NOW - 10)
+            self.assertFalse(observe([original, stale], observe([original])["previous"], updated=NOW + 10)["notices"])
+
+    def test_delayed_nonzero_exit_after_old_heartbeat(self):
+        first = job("bg-old", "failed", attempt="first")
+        before = observe([first])
+        retry = job("bg-new", "failed", attempt="second", retryOf="bg-old",
+                    stamp=NOW - 40, retryFailureAt=NOW + 1)
+        after = observe([first, retry], before["previous"], updated=NOW + 2)
+        self.assertEqual(len(after["notices"]), 1)
+        self.assertFalse(observe([first, retry], after["previous"], updated=NOW + 3)["notices"])
+
+    def test_only_latest_of_two_failures_between_polls(self):
+        original = job("1", "failed")
+        before = observe([original])
+        b = job("2", "failed", retryOf="1", finished=NOW+2, notifyPurpose="First")
+        c = job("3", "failed", retryOf="2", finished=NOW+3, notifyPurpose="Second")
+        after = observe([c, b, original], before["previous"], updated=NOW+4)
+        self.assertEqual(len(after["notices"]), 1)
+        self.assertIn("Second", after["notices"][0]["title"])
+
+    def test_one_success_notice_for_retry_chain(self):
+        a = job("1", "failed", recoveringBy="3")
+        b = job("2", "failed", retryOf="1", recoveringBy="3")
+        c = job("3", retryOf="2", recoveringFrom="2")
+        before = observe([job("1"), job("2")])
+        active = observe([a, b, c], before["previous"], updated=NOW + 1)
+        self.assertEqual(active["notices"], [])
+        success = [job("3", "completed", retryOf="2"), job("1", "failed", resolvedBy="3"),
+                   job("2", "failed", retryOf="1", resolvedBy="3")]
+        after = observe(success, active["previous"], updated=NOW + 2)
+        self.assertEqual([n["body"] for n in after["notices"]], ["Retry completed"])
+        only = observe(success, active["previous"], updated=NOW + 2, events=["completed"])
+        self.assertEqual([n["body"] for n in only["notices"]], ["Completed"])
+
     def test_resolved_background_retry_links_to_original_attempt(self):
         failed = job("bg-work", "failed", attempt="old-attempt")
         before = observe([failed])
