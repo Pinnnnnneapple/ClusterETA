@@ -152,7 +152,8 @@ def _validate_groups(host, where):
 def _validate_retry_links(host, where):
     scopes, ids = {}, {}
     for link, field in _records(host.get("retryLinks", []), f"{where}.retryLinks"):
-        if link.keys() != {"unit", "cwd", "failed", "retry"}:
+        required = {"unit", "cwd", "failed", "retry"}
+        if not required <= link.keys() <= required | {"dependency"}:
             raise ConfigError(f"{field} must contain unit, cwd, failed, and retry")
         unit, cwd = _text(link, "unit", field), _text(link, "cwd", field)
         if not cwd.startswith("/") or ".." in PurePosixPath(cwd).parts:
@@ -160,7 +161,9 @@ def _validate_retry_links(host, where):
         scope = (cwd, unit)
         scopes.setdefault(scope, []).append(link)
         exact = {}
-        for side, timing in (("failed", "finishedExact"), ("retry", "submittedExact")):
+        dependency = _text(link, "dependency", field) if "dependency" in link else None
+        retry_timing = "startedExact" if dependency else "submittedExact"
+        for side, timing in (("failed", "finishedExact"), ("retry", retry_timing)):
             attempt, location = link[side], f"{field}.{side}"
             if not isinstance(attempt, dict) or attempt.keys() - {"id", "name", "submitted", timing}:
                 raise ConfigError(f"{location} must describe one scheduler attempt")
@@ -181,7 +184,10 @@ def _validate_retry_links(host, where):
                 if attempt[timing] < attempt["submitted"]:
                     raise ConfigError(f"{location}.{timing} cannot be before submitted")
                 exact[side] = attempt[timing]
-        if exact and (len(exact) != 2 or exact["failed"] >= exact["retry"]):
+        if dependency and dependency != link["failed"]["id"]:
+            raise ConfigError(f"{field}.dependency must match failed.id exactly")
+        if exact and (len(exact) != 2 or exact["failed"] > exact["retry"]
+                      or (not dependency and exact["failed"] == exact["retry"])):
             raise ConfigError(f"{field} requires matching exact times with failure before retry")
     if any(not retry_scope_is_path(links) for links in scopes.values()):
         raise ConfigError(f"{where}.retryLinks unit must be unique or describe one unambiguous chain")
@@ -292,7 +298,52 @@ def load_config(path: Path) -> dict:
         _validate_groups(host, where)
         _validate_retry_links(host, where)
         _validate_background(host.get("backgroundTasks", []), f"{where}.backgroundTasks", background_ids)
+    schedulers = {host["name"]: host["scheduler"] for host in hosts}
     for summary, where in _records(config.get("summaries", []), "summaries"):
         _text(summary, "name", where)
         summary["file"] = _local_path(_text(summary, "file", where), directory, f"{where}.file")
+        _validate_summary_bindings(summary.get("bindings", {}), where, schedulers)
     return config
+
+
+def _validate_summary_bindings(bindings, where, schedulers):
+    from identity import ARRAY_IDS, LSF_ARRAY_NAME
+
+    if not isinstance(bindings, dict):
+        raise ConfigError(f"{where}.bindings must map summary metrics to scheduler bindings")
+    for index, (metric, binding) in enumerate(bindings.items()):
+        field = f"{where}.bindings entry {index + 1}"
+        if not metric.strip() or "\0" in metric:
+            raise ConfigError(f"{field} requires a nonempty summary metric")
+        required = {"host", "project", "attempts", "total"}
+        if (not isinstance(binding, dict) or not required <= binding.keys()
+                or binding.keys() - required - {"offset"}):
+            raise ConfigError(f"{field} must contain host, project, attempts, total, and optional offset")
+        scheduler = schedulers.get(_text(binding, "host", field))
+        if scheduler is None:
+            raise ConfigError(f"{field}.host must reference a configured scheduler host")
+        _text(binding, "project", field)
+        total, offset = binding["total"], binding.get("offset", 0)
+        if type(total) is not int or not 0 < total <= 1 << 53:
+            raise ConfigError(f"{field}.total must be a positive integer in the supported progress range")
+        if type(offset) is not int or not 0 < total + offset <= 1 << 53:
+            raise ConfigError(f"{field}.offset must be an integer with a positive adjusted total")
+        attempts = list(_records(binding["attempts"], f"{field}.attempts"))
+        if not attempts:
+            raise ConfigError(f"{field}.attempts must contain at least one scheduler attempt")
+        ids = set()
+        for attempt, location in attempts:
+            if attempt.keys() != {"id", "name", "submitted"}:
+                raise ConfigError(f"{location} must contain id, name, and submitted")
+            identifier = _text(attempt, "id", location)
+            name = _text(attempt, "name", location)
+            if (not ARRAY_IDS[scheduler].fullmatch(identifier)
+                    and (not single_job_id(identifier, scheduler)
+                         or scheduler == "lsf" and LSF_ARRAY_NAME.search(name))):
+                raise ConfigError(f"{location}.id must identify an individual scheduler job")
+            if identifier in ids:
+                raise ConfigError(f"{location}.id must be unique within the binding")
+            ids.add(identifier)
+            submitted = attempt["submitted"]
+            if type(submitted) is not int or not 0 < submitted < 1 << 53:
+                raise ConfigError(f"{location}.submitted must be positive integer Unix seconds")

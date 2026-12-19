@@ -21,8 +21,8 @@ from identity import (
     label as label_job, link_groups,
 )
 from predict import (
-    MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, RUN_RETENTION_SECONDS, clear_eta, enrich, no_eta,
-    reset_wrf_samples, set_eta,
+    FRESH_SECONDS, MAX_RATE_SAMPLES, RATE_WINDOW_SECONDS, RUN_RETENTION_SECONDS,
+    _key as progress_key, clear_eta, enrich, no_eta, reset_wrf_samples, set_eta,
 )
 from settings import ConfigError, LOCAL_BACKGROUND_HOST, data_dir, load_config, valid_target
 from sources import (
@@ -82,6 +82,8 @@ def remote(host):
     cmd = ssh_command(host.get("target"), host.get("identity"))
     remote_keys = ("scheduler", "wrf", "campaigns", "cycles", "plugins", "logRule", "backgroundTasks")
     cfg = {key: host[key] for key in remote_keys if key in host}
+    cfg["_terminalCycles"] = [link["retry"]["id"] for link in host.get("retryLinks", [])
+                              if "dependency" in link]
     script = "\n".join((ROOT / f).read_text(encoding="utf-8") for f in ("probe.py", "sources.py"))
     script += "\ncfg=json.loads(%r)\n" % json.dumps(cfg, allow_nan=False)
     if cfg.get("backgroundTasks"):
@@ -144,24 +146,86 @@ def collection_lock(path):
         os.close(fd)
 
 
-def local_rows(source):
+def local_rows(source, now=None):
     """Import an existing project summary, never invoke its collector."""
     payload = json.loads(Path(source["file"]).expanduser().read_text(encoding="utf-8-sig"))
     stamp = datetime.datetime.strptime(payload["checked_bjt"], "%Y-%m-%d %H:%M:%S BJT")
     ts = stamp.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
+    now = time.time() if now is None else now
     for name, data in payload.items():
         if not isinstance(data, dict) or "total" not in data:
             continue
         done, total = data.get("completed"), data["total"]
         if not (type(done) is int and type(total) is int and total > 0 and 0 <= done <= total):
             continue
-        verified = data.get("state") in ("accepted", "verified", "complete", "completed")
+        status = data.get("state")
+        verified = status in ("accepted", "verified", "complete", "completed")
         state = ("completed" if verified and done == total else
-                 "stale" if not 0 <= time.time()-ts < 1800 else
+                 "stale" if not 0 <= now-ts < FRESH_SECONDS else
                  "running" if data.get("running_verified") is True else "unknown")
-        yield dict(host=source["name"], id="@"+name, name=name, state=state,
+        row = dict(host=source["name"], id="@"+name, name=name, state=state,
                    done=done, total=total, stamp=ts, attempt=str(data.get("attempt", "")),
                    note="项目简报 · %d/%d · %s" % (done,total,payload["checked_bjt"]))
+        if (name in source.get("bindings", {}) and done < total
+                and state in ("running", "stale") and 0 < ts <= now
+                and (status in (None, "running", "stale")
+                     or status == "unverified" and data.get("running_verified") is True)):
+            row["_boundSummary"] = True
+        yield row
+
+
+def _healthy_summary_progress(row, history, now, cycles):
+    done, total, stamp = (row.get(key) for key in ("done", "total", "stamp"))
+    if (row["state"] != "running" or row.get("role") in {"group", "controller"}
+            or row.get("etaReason") in {"stale_progress", "invalid_progress"}
+            or row.get("_unhealthyRetry")
+            or not _finite_timing(total, 1 << 53) or total == 0
+            or not _finite_timing(done, total) or done != int(done)
+            or not _finite_timing(stamp, now) or now - stamp >= FRESH_SECONDS
+            or type(row.get("submitted")) is not int or not 0 < row["submitted"] <= stamp):
+        return False
+    if row.get("etaSource") == "history" and not cycles:
+        # A historical ETA can displace the reason for an invalid live sample.
+        key = progress_key(row["host"], row["id"])
+        samples = history.get("runs", {}).get(key, {}).get("samples")
+        return bool(samples and samples[-1] == [stamp, done, total])
+    return True
+
+
+def _summary_superseded(row, binding, scheduler_rows, healthy_progress, now):
+    offset = binding.get("offset", 0)
+    attempts = binding["attempts"]
+    if row["total"] != binding["total"] + offset or row["done"] < offset:
+        return False
+    host = binding["host"]
+    observed = []
+    for attempt in attempts:
+        matches = scheduler_rows.get((host, attempt["id"]), [])
+        if not matches:
+            continue
+        if len(matches) != 1:
+            return False
+        job = matches[0]
+        if (job["name"] != attempt["name"] or type(job.get("submitted")) is not int
+                or job["submitted"] != attempt["submitted"]
+                or job.get("notifyProject") != binding["project"]):
+            return False
+        observed.append(job)
+    if not any(row["attempt"] == host + "/" + job["id"] and row["stamp"] >= job["submitted"]
+               for job in observed):
+        return False
+    running = [job for job in observed if job["state"] == "running"]
+    if len(running) != 1:
+        return False
+    live = running[0]
+    if ((host, live["id"]) not in healthy_progress or live["total"] != binding["total"]
+            or not 0 <= now - live["stamp"] < FRESH_SECONDS
+            or any(job is not live and (job["state"] != "failed"
+                                       or job.get("recoveringBy") != live["id"])
+                   for job in observed)):
+        return False
+    adjusted = live["done"] + offset
+    return adjusted == row["done"] or (adjusted > row["done"] and live["stamp"] > row["stamp"])
 
 
 CYCLE_HISTORY_SECONDS = 30 * 24 * 60 * 60
@@ -566,12 +630,49 @@ def background_snapshot(rows, host, cache, now):
     return jobs
 
 
+def _cycle_handoffs(rows, host):
+    """Use a scheduler dependency only within one exact registered work stream."""
+    links = host.get("retryLinks", [])
+    reserved = {link[side]["id"] for link in links for side in ("failed", "retry")}
+    groups = {}
+    for row in rows:
+        parent = row.get("_cycleParent")
+        spec = host.get("cycles", {}).get(row["id"])
+        if host["scheduler"] != "lsf" or not spec or spec["name"] != row["name"]:
+            continue
+        key = (spec["folder"], spec["group"], tuple(spec["stamps"]))
+        groups.setdefault(key, []).append((row, parent))
+    extra = []
+    for key, peers in groups.items():
+        if len(peers) != 2 or any(r["id"] in reserved for r, _ in peers):
+            continue
+        for (new, parent), (old, reverse) in (peers, peers[::-1]):
+            cwd = new.get("cwd", "")
+            if (parent != old["id"] or reverse or old["state"] != "failed"
+                    or not cwd.startswith("/") or cwd != old.get("cwd")
+                    or not all(type(r.get("submitted")) is int for r in (old, new))
+                    or new["submitted"] > old.get("finished", 0)):
+                continue
+            for row in (old, new):
+                label_job(row, host)
+            if not old.get("notifyProject") or old["notifyProject"] != new.get("notifyProject"):
+                continue
+            failed, retry = ({k: r[k] for k in ("id", "name", "submitted")} for r in (old, new))
+            unit = "cycles-" + hashlib.sha256(json.dumps(key).encode()).hexdigest()
+            extra.append(dict(unit=unit, cwd=cwd, failed=failed, retry=retry, dependency=parent))
+    return dict(host, retryLinks=links + extra) if extra else host
+
+
 def snapshot(config, db, fetch=remote):
     local_tasks = config.get("backgroundTasks", [])
     hosts = config.get("hosts", [])
     if (not hosts and not local_tasks) or len({h["name"] for h in hosts}) != len(hosts):
         raise ValueError("host names")
     errors, jobs = [], []
+    summaries = config.get("summaries", [])
+    summary_hosts = {binding["host"] for source in summaries
+                     for binding in source.get("bindings", {}).values()}
+    scheduler_rows, healthy_progress = {}, set()
     with concurrent.futures.ThreadPoolExecutor(max_workers=4) as pool:
         calls = [(h, pool.submit(fetch, h)) for h in hosts]
         for h, future in calls:
@@ -597,12 +698,17 @@ def snapshot(config, db, fetch=remote):
                 retry_cache = {field: cache[field]
                                for field in ("resolutions", "explicitResolutions", "explicitLinkIds")
                                if field in cache}
-                identify(rows, h, retry_cache, now)
+                identify(rows, _cycle_handoffs(rows, h), retry_cache, now)
                 link_groups(rows, h)
                 for row in rows:
                     if row.get("recoveringFrom") and row.get("cycleReadInvalid"):
                         row["_unhealthyRetry"] = True
                 forecast_rows = [r for r in rows if r.get("role") not in {"group", "controller"}]
+                summary_candidates = [(r, "receipts" in r) for r in forecast_rows
+                                      if label in summary_hosts and r["state"] == "running"
+                                      and not r.get("cycleReadInvalid")
+                                      and not r.get("cycleEvidence", {}).get("ambiguousWriter")
+                                      and not r.get("cycleEvidence", {}).get("invalid")]
                 notes = [r.get("note") for r in rows]
                 history = copy.deepcopy(cache.get("history", {}))
                 enrich([r for r in forecast_rows if "receipts" not in r], history, now)
@@ -647,9 +753,15 @@ def snapshot(config, db, fetch=remote):
                         low, high = r["eta_spread"]
                         interval = "范围 %d–%d 分钟" % (low // 60, (high + 59) // 60)
                         r["note"] = r["note"] + " · " + interval if r.get("note") else interval
+                current_progress = {(label, r["id"]) for r, cycles in summary_candidates
+                                    if _healthy_summary_progress(r, history, now, cycles)}
                 clear_unhealthy_recovery(rows)
                 cache.update(retry_cache, rows=rows, stamp=now, history=history)
                 jobs.extend(rows)
+                if label in summary_hosts:
+                    healthy_progress.update(current_progress)
+                    for r in rows:
+                        scheduler_rows.setdefault((label, r["id"]), []).append(r)
             except Exception as exc:
                 reason = ("连接超时" if isinstance(exc, subprocess.TimeoutExpired) else
                           "SSH 连接失败" if str(exc) == "SSH" else
@@ -681,17 +793,22 @@ def snapshot(config, db, fetch=remote):
             rows = None
             errors.append(LOCAL_BACKGROUND_HOST + " · 后台任务读取失败")
         jobs.extend(background_snapshot(rows, local, db.setdefault("local:background", {}), time.time()))
-    for source in config.get("summaries", []):
+    for source in summaries:
         try:
-            rows = list(local_rows(source))
+            now = time.time()
+            rows = list(local_rows(source, now))
             for row in rows:
                 label_job(row, {})
                 row["notifyProject"] = source["name"]
             notes = [r["note"] for r in rows]
-            enrich(rows, db.setdefault("summary:"+source["name"], {}), time.time())
+            enrich(rows, db.setdefault("summary:"+source["name"], {}), now)
             for r, note in zip(rows, notes):
                 r["note"] = note + (" · "+r["note"] if r.get("note") else "")
-            jobs.extend(rows)
+                if (r.pop("_boundSummary", False) and r["state"] in ("running", "stale")
+                        and _summary_superseded(r, source["bindings"][r["name"]],
+                                                scheduler_rows, healthy_progress, now)):
+                    continue
+                jobs.append(r)
         except (ValueError, TypeError, KeyError, OSError):
             errors.append(source["name"] + " · 简报读取失败")
     return dict(updated=time.time(), jobs=jobs, errors=errors)

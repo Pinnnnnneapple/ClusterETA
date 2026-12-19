@@ -35,3 +35,54 @@ Register each attempt separately in the same host’s background task list, or i
 只有证据充分、当前仍在正常运行的续跑才会折叠旧失败。排队、失联或停滞时不显示「已恢复运行」。再次失败会标红。通过完成核验后才解除原告警。采集器不提交或重启任何作业。
 
 Only a confirmed, healthy running retry folds the past failure. Queued, stale and stalled attempts do not qualify. A failed retry is flagged again. Completion requires the configured checks. The monitor never submits or restarts a job.
+
+<a id="handoffs"></a>
+## 提前排队的保底作业 · Pre-submitted backups
+
+同一批次、同一工作单元的保底作业可以提前提交。LSF 上，同一项目、工作目录、轮次目录、组和轮次清单只有两条匹配记录时，采集器会尝试读取直接的 `ended(ID)` 或 `exit(ID)` 依赖。只靠名字、作业号顺序或普通下游依赖不能消警。时间精度不足时，请按下例登记。
+
+For LSF, automatic detection checks for a direct `ended(ID)` or `exit(ID)` dependency between two jobs registered for the same project, working directory and exact cycle sequence. A bounded read-only query runs inside the existing SSH session. If the scheduler cannot show the dependency or the order is ambiguous, use an explicit binding.
+
+在 LSF、Slurm 或 PBS 的主机配置中，`dependency` 表示已从提交回执或调度记录核实的直接前置作业 ID。只登记真正接续原任务的作业。两次提交都用快照中的提交时间。同一分钟交接时，另从详细记录填写精确到秒的结束和启动时间，允许同秒交接。没有精确记录时省略这两个字段，只有时间范围能证明先后顺序才会关联。
+
+For LSF, Slurm and PBS, use `dependency` to attest that the backup directly depends on the failed job and continues its work. Verify this in submission or accounting records first. Use both snapshot submission timestamps. When the displayed times overlap, include both exact Unix times from detailed accounting. A handoff at the same second is allowed. Otherwise omit both exact fields.
+
+```json
+{
+  "retryLinks": [{
+    "unit": "batch-3-tile-5",
+    "cwd": "/work/forecast",
+    "dependency": "301",
+    "failed": {"id": "301", "name": "tile05", "submitted": 1800000000, "finishedExact": 1800000316},
+    "retry": {"id": "307", "name": "tile05_resume", "submitted": 1800000000, "startedExact": 1800000316}
+  }]
+}
+```
+
+接手后须有新进度。排队、缺少新回执、停滞或时间矛盾时保留告警。成功退出还须有本次运行期间的满额进度。科研验收仍然独立。
+
+A running backup needs a positive progress receipt after its start, at most two hours old. Stricter source freshness checks still apply. A successful exit needs full progress recorded during that attempt. Independent result acceptance stays separate.
+
+### 简报去重 · Duplicate summaries
+
+在对应的 `summaries` 条目里加入以下字段。只映射已核实使用相同单位、同一工作范围的计数。简报的 `attempt` 写作 `lab/301` 或 `lab/307`。如果简报只计第 21 轮起的进度，实时值为 35/100，设置 `offset` 为 -20，简报应为 15/80。仅在实时进度可靠、相同或有更新的进展时折叠重复项。验收结果、冲突记录和原始文件保留。
+
+Add this field to the corresponding `summaries` entry. Bind only equivalent counters. The report must identify its `attempt` as `lab/301` or `lab/307`. The optional fixed offset applies to both numerator and denominator. For example, an offset of -20 maps live progress of 35/100 to 15/80. Fresh matching or newer progress suppresses the duplicate in shared snapshots. Conflicts, accepted results and original files are preserved.
+
+```json
+{
+  "bindings": {
+    "Rounds": {
+      "host": "lab", "project": "Forecast", "total": 100, "offset": -20,
+      "attempts": [
+        {"id": "301", "name": "tile05", "submitted": 1800000000},
+        {"id": "307", "name": "tile05_resume", "submitted": 1800000000}
+      ]
+    }
+  }
+}
+```
+
+终态核实需要可留存的进度文件或轮次回执。仅在运行中读取的 WRF 或日志进度无法单独证明成功退出。结束时间只精确到分钟时，该分钟内新出现的回执不能单独证明在退出前已经完成。
+
+Terminal verification requires a persistent progress file or cycle receipts. Live-only WRF and log samples cannot establish completion after exit. With minute-resolution finish times, a receipt later than the earliest possible exit is insufficient.

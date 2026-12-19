@@ -323,6 +323,44 @@ def _lsf_jobs(output, wide=False, extended=False):
     return jobs
 
 
+def _cycle_dependencies(jobs, config):
+    """Read only direct failure/termination dependencies for registered cycle peers."""
+    scopes = {}
+    for job in jobs:
+        spec = config.get("cycles", {}).get(job["id"])
+        if (spec and spec["name"] == job["name"] and re.fullmatch(r"[0-9]{1,18}", job["id"])):
+            key = (spec["folder"], spec["group"], tuple(spec["stamps"]))
+            scopes.setdefault(key, []).append(job)
+    targets = {}
+    for peers in scopes.values():
+        # Never guess between simultaneous writers or branches.
+        if len(peers) != 2 or not any(j["state"] == "failed" for j in peers):
+            continue
+        for job in peers:
+            if job["state"] in ("running", "failed", "completed"):
+                targets[job["id"]] = job
+    if not targets or len(targets) > 64:
+        return
+    try:
+        output = _query(["bjobs", "-a", "-noheader", "-o",
+                         "jobid jobindex dependency delimiter='|'"] + sorted(targets))
+    except ProbeError:
+        return
+    found = {}
+    for line in output.splitlines():
+        fields = [part.strip() for part in line.split("|", 2)]
+        if len(fields) != 3 or fields[0] not in targets or fields[0] in found:
+            return
+        if fields[1] not in ("", "-", "0"):
+            return
+        found[fields[0]] = fields[2]
+    if found.keys() != targets.keys():
+        return
+    for identifier, condition in found.items():
+        match = re.fullmatch(r"(?:ended|exit)\(([0-9]+)\)", condition)
+        targets[identifier]["_cycleParent"] = match.group(1) if match else ""
+
+
 def _lsf():
     try:
         return _lsf_jobs(_query(["bjobs", "-a", "-noheader", "-o", LSF_FORMAT]), extended=True)
@@ -689,6 +727,8 @@ def probe(config):
             r"([0-9]{1,12})[ \t]*/[ \t]*([0-9]{1,12})[ \t]*\Z"
         )
     jobs = adapter(username)
+    if scheduler == "lsf" and "cycles" in config.get("plugins", ("cycles",)):
+        _cycle_dependencies(jobs, config)
     config["detected"] = scheduler
 
     campaign_freshness = {}

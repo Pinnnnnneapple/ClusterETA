@@ -44,6 +44,24 @@ def explicit_pair():
     return rows, host, int(datetime(2024, 12, 15, 10).timestamp())
 
 
+def handoff_pair():
+    rows = _lsf_jobs(
+        "11|-|EXIT|Dec 15 09:30 2024|Dec 15 09:32 2024|42|8|/lab/work/model|"
+        "sim_x_gate|Dec 15 09:36 2024|worker --threads 8\n"
+        "12|-|DONE|Dec 15 09:33 2024|Dec 15 09:36 2024|42|1|/lab/work/model|"
+        "sim_x_check|Dec 15 09:39 2024|worker --threads 1", extended=True)
+    for row in rows:
+        row["host"] = HOST["name"]
+    start = int(rows[1]["start_hint"])
+    rows[1].update(done=4, total=4, stamp=start + 100)
+    host = dict(HOST, retryLinks=[dict(
+        unit="gate-batch-a", cwd=rows[0]["cwd"], dependency="11",
+        failed=dict(id="11", name=rows[0]["name"], submitted=rows[0]["submitted"], finishedExact=start + 12),
+        retry=dict(id="12", name=rows[1]["name"], submitted=rows[1]["submitted"], startedExact=start + 12),
+    )])
+    return rows, host, int(datetime(2024, 12, 15, 10).timestamp())
+
+
 class IdentityTests(unittest.TestCase):
     def test_renamed(self):
         a, b = pair()
@@ -389,3 +407,124 @@ class ExplicitRetryTests(unittest.TestCase):
             del invalid["retryLinks"][0]["retry"]["submittedExact"]
             with self.assertRaisesRegex(ConfigError, "matching exact times"):
                 read(invalid)
+
+
+class HandoffRetryTests(unittest.TestCase):
+    def test_pre_submitted_handoff_uses_actual_start_and_exact_equality(self):
+        rows, host, now = handoff_pair()
+        self.assertLess(rows[1]["submitted"], rows[0]["finished"])
+        without_link = deepcopy(rows)
+        identify(without_link, HOST, {}, now)
+        self.assertNotIn("resolvedBy", without_link[0])
+        proven = deepcopy(rows)
+        identify(proven, host, {}, now)
+        self.assertEqual((proven[0]["resolvedBy"], proven[1]["retryOf"]), ("12", "11"))
+
+        link = host["retryLinks"][0]
+        del link["failed"]["finishedExact"], link["retry"]["startedExact"]
+        overlapping = deepcopy(rows)
+        identify(overlapping, host, {}, now)
+        self.assertNotIn("resolvedBy", overlapping[0])
+        rows[1]["start_hint"] = str(rows[0]["finished"] + 1)
+        rows[1]["_start_upper"] = rows[0]["finished"] + 60
+        rows[1]["stamp"] = rows[1]["_start_upper"] + 1
+        identify(rows, host, {}, now)
+        self.assertEqual(rows[0]["resolvedBy"], "12")
+
+    def test_handoff_rejects_mismatched_dependency_and_scheduler_bounds(self):
+        for field, value in (("dependency", "011"), ("startedExact", "before"), ("startedExact", "later"),
+                             ("finishedExact", "later"), ("start_hint", None), ("_start_upper", 1),
+                             ("_cycleParent", ""), ("_cycleParent", "13")):
+            with self.subTest(field=field, value=value):
+                rows, host, now = handoff_pair()
+                link = host["retryLinks"][0]
+                start = int(rows[1]["start_hint"])
+                if field == "dependency":
+                    link[field] = value
+                elif field == "startedExact":
+                    link["retry"][field] = start - 1 if value == "before" else start + 60
+                elif field == "finishedExact":
+                    link["failed"][field] = start + 13
+                else:
+                    rows[1][field] = value
+                identify(rows, host, {}, now)
+                self.assertNotIn("resolvedBy", rows[0])
+                self.assertNotIn("retryOf", rows[1])
+                self.assertNotIn("_cycleParent", rows[1])
+
+    def test_handoff_requires_progress_within_the_allocation(self):
+        changes = (dict(done=0), dict(done=True), dict(total=0), dict(total=2), dict(stamp=None),
+                   dict(stamp=float("nan")), dict(cycleReadInvalid=True), dict(_unhealthyRetry=True),
+                   dict(cycleEvidence={"invalid": True}), dict(etaReason="invalid_progress"),
+                   dict(etaReason="stale_progress"))
+        for state in ("running", "completed"):
+            rows, host, now = handoff_pair()
+            if state == "running":
+                rows[1].update(state=state, done=3)
+                rows[1].pop("finished")
+                rows[1].pop("_finish_lower")
+            live = deepcopy(rows)
+            label = "recoveringBy" if state == "running" else "resolvedBy"
+            identify(live, host, {}, now)
+            self.assertEqual(live[0][label], "12")
+
+            limit = now if state == "running" else rows[1]["finished"]
+            invalid_counts = (dict(total=5),) if state == "completed" else ()
+            for change in (*changes, *invalid_counts, dict(stamp=host["retryLinks"][0]["retry"]["startedExact"]), dict(stamp=limit + 1)):
+                with self.subTest(state=state, change=change):
+                    invalid = deepcopy(rows)
+                    invalid[1].update(change)
+                    identify(invalid, host, {}, now)
+                    self.assertNotIn(label, invalid[0])
+                    self.assertNotIn("retryOf", invalid[1])
+
+            aged = deepcopy(rows)
+            identify(aged, host, {}, rows[1]["stamp"] + 7201)
+            self.assertEqual(aged[0].get(label), "12" if state == "completed" else None)
+
+    def test_terminal_handoff_chain_retains_and_invalidates_ancestral_resolution(self):
+        rows, host, now = handoff_pair()
+        rows[1].update(state="failed", done=None, total=None, stamp=None)
+        start = rows[1]["finished"] + 1
+        last = dict(host=HOST["name"], id="13", name="another", cwd=rows[0]["cwd"],
+                    submitted=rows[1]["submitted"] + 60, start_hint=str(start),
+                    finished=start + 75, state="completed", done=4, total=4, stamp=start + 60)
+        rows.append(last)
+        original = host["retryLinks"][0]
+        extra = dict(cwd=original["cwd"], unit=original["unit"], dependency="12",
+                     failed={k: rows[1][k] for k in ("id", "name", "submitted")},
+                     retry={k: last[k] for k in ("id", "name", "submitted")})
+        host["retryLinks"].insert(0, extra)
+        config = dict(hosts=[host])
+        with patch("collect.time.time", return_value=now):
+            cache = {}
+            live = snapshot(config, cache, lambda _: deepcopy(rows))["jobs"]
+            self.assertEqual([r.get("resolvedBy") for r in live], ["13", "13", None])
+            failed = dict(last, state="failed")
+            reused = snapshot(config, deepcopy(cache), lambda _: [deepcopy(rows[0]), failed])["jobs"]
+            self.assertNotIn("resolvedBy", reused[0])
+            retained = snapshot(config, cache, lambda _: [deepcopy(rows[0])])["jobs"]
+            self.assertEqual(retained[0]["resolvedBy"], "13")
+            shortened = dict(hosts=[dict(host, retryLinks=[original])])
+            stale = snapshot(shortened, cache, lambda _: None)["jobs"]
+            self.assertEqual(stale[0]["state"], "stale")
+            self.assertNotIn("resolvedBy", stale[0])
+
+    def test_handoff_config_accepts_exact_equality_and_requires_the_correct_pair(self):
+        _, host, _ = handoff_pair()
+        with TemporaryDirectory() as directory:
+            path = Path(directory) / "config.json"
+
+            def read(candidate):
+                path.write_text(json.dumps(dict(hosts=[candidate])), encoding="utf-8")
+                return load_config(path)
+
+            self.assertEqual(read(host)["hosts"][0]["retryLinks"], host["retryLinks"])
+            original = host["retryLinks"][0]
+            for change, message in ((dict(dependency="011"), "must match failed.id"),
+                                    (dict(dependency=True), "nonempty text"),
+                                    (dict(retry={**original["retry"], "submittedExact": 1}), "scheduler attempt"),
+                                    (dict(retry={k: v for k, v in original["retry"].items() if k != "startedExact"}),
+                                     "matching exact times")):
+                with self.subTest(change=change), self.assertRaisesRegex(ConfigError, message):
+                    read(dict(host, retryLinks=[{**original, **change}]))

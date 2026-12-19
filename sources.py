@@ -479,6 +479,8 @@ def _progress(rows, config):
             continue
         try:
             data, mtime = small(Path.home() / ".hpc-progress" / (key + ".json"))
+            if any(isinstance(data[k], bool) for k in ("done", "total", "stamp")):
+                continue
             done, total, stamp = (float(data[k]) for k in ("done", "total", "stamp"))
             start = float(row.get("start_hint") or 0)
             if not start and row.get("elapsed") is not None and row["state"] == "running":
@@ -1019,10 +1021,25 @@ def _cycle_timing(row, peers, times, now):
     return live, {"start": start, "history": history, "allocations": allocations}
 
 
+def _unique_cycle_writer(row, peers, stamp, now):
+    for peer in peers:
+        if peer is row or peer["state"] == "queued":
+            continue
+        if peer["state"] in ("failed", "completed") and 0 < (peer.get("finished") or 0) < stamp:
+            continue
+        start = _cycle_start(peer, now)
+        if start is None or start <= stamp:
+            return False
+    return True
+
+
 def cycles(rows, config):
     """Read one canonical chain per configured cycle group, within a shared budget."""
     definitions = config.get("cycles", {})
     identifiers = Counter(row["id"] for row in rows)
+    terminal_ids = set(config.get("_terminalCycles", ()))
+    terminal_ids.update(link["retry"]["id"] for link in config.get("retryLinks", [])
+                        if "dependency" in link)
     groups = {}
     for row in rows:
         spec = definitions.get(row["id"])
@@ -1035,17 +1052,30 @@ def cycles(rows, config):
     now = time.time()
     for (root, group, stamps), peers in groups.items():
         active = [row for row in peers if row["state"] == "running"]
-        if not active:
+        terminal = [row for row in peers if row["state"] == "completed" and
+                    (row.get("_cycleParent") or row["id"] in terminal_ids)]
+        if not active and not terminal:
             continue
         try:
             times = _cycle_times(root, group, stamps, budget, now)
         except _CAMPAIGN_ERRORS:
-            for row in active:
+            for row in active + terminal:
                 row["cycleReadInvalid"] = True
                 row["note"] = "轮次记录待核实"
             continue
+        for row in terminal:
+            # A successful wrapper may have done no work. Require the whole
+            # contiguous sequence, and let identity check its final timestamp.
+            if (times and len(times) == len(stamps)
+                    and _unique_cycle_writer(row, peers, times[-1], now)
+                    and all(a < b for a, b in zip(times, times[1:]))):
+                row.update(done=len(times), total=len(stamps), stamp=times[-1])
+            else:
+                row["cycleReadInvalid"] = True
         for row in active:
             recent, evidence = _cycle_timing(row, peers, times, now)
+            if times and not _unique_cycle_writer(row, peers, times[-1], now):
+                evidence["ambiguousWriter"] = True
             row.pop("progressBasis", None)
             row.update(done=len(times), total=len(stamps), receipts=recent, cycleEvidence=evidence,
                        note="已发布 %d/%d 轮" % (len(times), len(stamps)))
