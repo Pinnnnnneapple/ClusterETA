@@ -213,6 +213,16 @@ class TransitionTests(unittest.TestCase):
         only = observe(success, active["previous"], updated=NOW + 2, events=["completed"])
         self.assertEqual([n["body"] for n in only["notices"]], ["Completed"])
 
+    def test_inferred_background_completion_notifies_once(self):
+        failed = job("bg-1", "failed", attempt="original")
+        active = job("bg-2", attempt="next")
+        baseline = observe([failed, active])
+        finished = [dict(active, state="completed", retryOf="bg-1"), dict(failed, resolvedBy="bg-2")]
+        result = observe(finished, baseline["previous"], updated=NOW + 1)
+        self.assertEqual([n["body"] for n in result["notices"]], ["Retry completed"])
+        repeat = observe(finished[::-1], result["previous"], updated=NOW + 2)
+        self.assertEqual(repeat["notices"], [])
+
     def test_resolved_background_retry_links_to_original_attempt(self):
         failed = job("bg-work", "failed", attempt="old-attempt")
         before = observe([failed])

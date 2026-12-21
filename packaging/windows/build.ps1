@@ -10,7 +10,7 @@ $artifacts = Join-Path $build 'artifacts'
 $dist = Join-Path $build 'dist'
 $bundle = Join-Path $dist 'ClusterETA'
 $icon = Join-Path $repo 'assets/ClusterETA.ico'
-$version = '0.7.3'
+$version = '0.7.4'
 
 $compiler = Get-Command ISCC.exe -CommandType Application -ErrorAction SilentlyContinue
 if ($compiler) {

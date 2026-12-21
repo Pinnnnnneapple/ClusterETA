@@ -4,13 +4,15 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.7.3 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
+**0.7.4 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
 
 Right-click a failed job in the details window to mark it handled or remove it. History lets you undo either action while the scheduler still reports the attempt. These choices stay on this device and keep new failures visible. They do not change server history or verify research outputs. See [linking a renamed retry](docs/retries.md).
 
 While a linked retry is running normally, both desktops show a yellow retry label on the active job and fold the original failure. The new attempt keeps its progress and ETA. A fresh failure can alert again. See [retry configuration](docs/retries.md).
 
-Pre-submitted backups can now take over after a verified failure. A fresh progress receipt confirms the handoff. [Configure handoffs and duplicate summaries](docs/retries.md#handoffs).
+If a background retry finishes successfully without an explicit link to its registered predecessor, both desktops can clear the old warning using a shared work ID and verified exit records. [Automatic matching](docs/retries.md#automatic).
+
+Pre-submitted backups can take over after a verified failure. A fresh progress receipt confirms the handoff. [Configure handoffs and duplicate summaries](docs/retries.md#handoffs).
 
 ## Download and quick start
 

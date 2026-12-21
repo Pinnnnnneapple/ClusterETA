@@ -36,6 +36,28 @@ Register each attempt separately in the same host’s background task list, or i
 
 Only a confirmed, healthy running retry folds the past failure. Queued, stale and stalled attempts do not qualify. A failed retry is flagged again. Completion requires the configured checks. The monitor never submits or restarts a job.
 
+<a id="automatic"></a>
+### 自动识别成功补跑 · Automatic matching after success
+
+如果忘了填 `retryOf`，最简单的做法是给同一项目、同一批次、同一工作单元的两次后台运行填写相同的 `retryUnit`。每次运行仍需独立的进程身份、状态文件和退出文件。不要把整个项目共用的名字当作工作单元。
+
+If you omitted `retryOf`, give the two background attempts the same `retryUnit` for one specific batch and unit of work within a project. Each launch needs its own process identity, status file and exit file. For example, merge these fields into the two registrations.
+
+```json
+[
+  {"id": "download-a", "project": "Forecast", "retryUnit": "archive-2026-04-batch-03"},
+  {"id": "download-b", "project": "Forecast", "retryUnit": "archive-2026-04-batch-03"}
+]
+```
+
+两条记录都没有 `retryUnit` 时，采集器也能核对 `expected` 中的 `input_sha256`、`work_sha256` 或 `batch_sha256`。至少一个指纹须代表实际工作范围，且项目、脚本、参数、用途和工作字段一致。不能仅凭名称或代码版本消警。
+
+Without a unit, both receipts must match the same work fields in `expected`, including at least one of `input_sha256`, `work_sha256` or `batch_sha256`. Use a digest specific to the work. Project, script, arguments and nonempty purpose must match as well.
+
+同一主机上必须恰好有两条匹配记录。首次非零退出须早于补跑启动，补跑须达到总量且随后以零退出。失败报告可在补跑最后一次更新前补写。若补跑仍在运行、有多个候选或缺少凭据，旧告警保留。需要在运行中折叠告警或关联多次补跑时，请明确填写 `retryOf`。
+
+Exactly two matching registrations on the same host are required. The first nonzero exit must precede the second launch, even if the failure report was backfilled by the final retry update. The retry must reach its total and exit successfully at or after its final update. Missing evidence or multiple candidates leave the warning visible. Use explicit links for ongoing retries or longer chains.
+
 <a id="handoffs"></a>
 ## 提前排队的保底作业 · Pre-submitted backups
 

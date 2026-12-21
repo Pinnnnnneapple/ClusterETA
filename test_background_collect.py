@@ -193,6 +193,108 @@ class LinkedBackgroundTests(unittest.TestCase):
                 self.assertFalse(any("recoveringBy" in row for row in rows))
                 self.assertNotIn("retryOf", rows[-1])
 
+    def implicit_pair(self, *, unit=True):
+        old = self.spec("implicit-old", self.started, 421, "a")
+        new = self.spec("implicit-new", self.started + 60, 422, "b")
+        for spec in (old, new):
+            spec["purpose"] = "示例数据采集"
+            if unit:
+                # Identity is scoped by retryUnit, not package hashes.
+                spec["expected"] = {k: spec["expected"][k] for k in ("host", "pid", "started_utc")}
+            else:
+                spec.pop("retryUnit")
+                spec["expected"].pop("package_sha256")
+        if unit:
+            new["script"] = "replacement_stage.py"
+        # The status was written retrospectively, but the exit predates launch.
+        self.write(old, self.started + 61, status="failed")
+        self.exit(old, self.started + 40, 1)
+        self.write(new, self.started + 100, status="success", done=new["total"])
+        self.exit(new, self.started + 105, 0)
+        return old, new
+
+    def test_inferred_completed_retry_both_sources_and_order(self):
+        for unit in (True, False):
+            for remote in (False, True):
+                for reverse in (False, True):
+                    with self.subTest(unit=unit, remote=remote, reverse=reverse):
+                        old, new = self.implicit_pair(unit=unit)
+                        specs = [old, new][::(-1 if reverse else 1)]
+                        rows = {row["id"]: row for row in self.snapshot(*specs, remote=remote)}
+                        self.assertEqual((rows["bg-implicit-old"]["state"],
+                                          rows["bg-implicit-old"]["resolvedBy"],
+                                          rows["bg-implicit-new"]["retryOf"]),
+                                         ("failed", "bg-implicit-new", "bg-implicit-old"))
+
+    def test_inference_requires_unambiguous_verified_completion(self):
+        for scenario in ("missing", "invalid", "late", "new_missing", "new_invalid", "new_early",
+                         "stale", "incomplete", "failed", "running", "ambiguous", "missing_scope", "conflict"):
+            for remote in (False, True):
+                with self.subTest(scenario=scenario, remote=remote):
+                    old, new = self.implicit_pair()
+                    specs = [old, new]
+                    if scenario == "missing":
+                        Path(old["exitFile"]).unlink()
+                    elif scenario == "invalid":
+                        write_test_receipt(Path(old["exitFile"]), {"exit_code": "bad"})
+                    elif scenario == "late":
+                        self.exit(old, self.started + 65, 1)
+                    elif scenario == "new_missing":
+                        Path(new["exitFile"]).unlink()
+                    elif scenario == "new_invalid":
+                        write_test_receipt(Path(new["exitFile"]), {"exit_code": "bad"})
+                    elif scenario == "new_early":
+                        self.exit(new, self.started + 95, 0)
+                    elif scenario == "stale":
+                        self.write(new, self.started + 100, status="success", done=new["total"], pid=999)
+                    elif scenario == "incomplete":
+                        self.write(new, self.started + 100, status="success", done=4)
+                    elif scenario == "failed":
+                        self.write(new, self.started + 100, status="failed")
+                        self.exit(new, self.started + 105, 1)
+                    elif scenario == "running":
+                        self.write(new, self.started + 100)
+                        Path(new["exitFile"]).unlink()
+                    elif scenario == "ambiguous":
+                        third = self.spec("implicit-third", self.started + 65, 423, "c")
+                        third["purpose"] = new["purpose"]
+                        third["script"] = new["script"]
+                        third["expected"] = {k: third["expected"][k] for k in ("host", "pid", "started_utc")}
+                        self.write(third, self.started + 110, status="success", done=third["total"])
+                        self.exit(third, self.started + 115, 0)
+                        specs.append(third)
+                    elif scenario == "missing_scope":
+                        old.pop("retryUnit")
+                        new.pop("retryUnit")
+                    else:
+                        new["retryOf"] = "unrelated"
+                    rows = self.snapshot(*specs, remote=remote)
+                    self.assertFalse(any("resolvedBy" in row or "retryOf" in row for row in rows))
+
+    def test_same_file_cannot_prove_both_status_and_exit(self):
+        old, new = self.implicit_pair()
+        self.write(old, self.started + 35, status="failed", exit_code=1)
+        Path(old["exitFile"]).unlink()
+        os.link(old["file"], old["exitFile"])
+        os.utime(old["file"], (self.started + 40,) * 2)
+        for remote in (False, True):
+            rows = self.snapshot(old, new, remote=remote)
+            self.assertNotIn("resolvedBy", rows[0])
+            self.assertNotIn("retryOf", rows[1])
+
+    def test_digest_inference_does_not_cross_work_boundaries(self):
+        for change in (dict(project="other"), dict(script="other.py"), dict(args=["other"]),
+                       dict(purpose="other"), dict(unit="other")):
+            with self.subTest(change=change):
+                old, new = self.implicit_pair(unit=False)
+                rows = self.snapshot(old, dict(new, **change))
+                self.assertNotIn("resolvedBy", rows[0])
+        old, new = self.implicit_pair(unit=False)
+        new["expected"]["input_sha256"] = "e" * 64
+        self.write(new, self.started + 100, status="success", done=new["total"])
+        self.exit(new, self.started + 105, 0)
+        self.assertNotIn("resolvedBy", self.snapshot(old, new)[0])
+
     def test_recovery_expires_at_stall_boundary(self):
         self.new["stallSeconds"] = 100
         self.now = self.started + 170

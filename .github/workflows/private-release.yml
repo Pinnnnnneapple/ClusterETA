@@ -106,9 +106,9 @@ jobs:
           cd release
           sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
           cat > notes.txt <<'NOTES'
-          Both desktops recognize pre-submitted backups with verified handoff timing and new progress. You can bind duplicate summary metrics to the live counter. Unverified handoffs keep their warnings.
+          macOS and Windows can now clear a background failure after a verified successful retry even if retryOf was omitted. Both attempts need matching work identity and separate exit records. Ambiguous matches stay visible.
 
-          Mac 和 Windows 支持提前排队的保底作业。核实交接时间和接手后的新进度后，自动折叠旧失败。可把重复简报关联到实时进度。证据不足时保留告警。
+          Mac 和 Windows 支持自动识别漏填 retryOf 的后台补跑。核实两次运行属于同一工作单元、退出记录独立且补跑完成后，自动解除旧告警。存在多个候选或凭据不足时保留告警。
 
           macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
           Windows 10/11 x64. SSH access to your cluster is required for live monitoring.

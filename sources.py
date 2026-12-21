@@ -26,14 +26,14 @@ def small(path):
         return json.loads(f.read(1024 * 1024)), st.st_mtime
 
 
-def _owned_bytes(value, limit):
+def _owned_bytes(value, limit, identities=None):
     path = Path(value).expanduser()
     if sys.platform == "win32":
         try:
             from win_background import owned_bytes
         except ImportError:
             raise ValueError("Windows receipt verification is unavailable") from None
-        return owned_bytes(path, limit)
+        return owned_bytes(path, limit, identities)
     if not path.is_absolute() or not hasattr(os, "O_NOFOLLOW"):
         raise ValueError("unsupported receipt path")
     fd = os.open(str(path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
@@ -46,6 +46,8 @@ def _owned_bytes(value, limit):
     if len(data) > limit or (after.st_size, after.st_mtime_ns, after.st_ctime_ns) != (
             st.st_size, st.st_mtime_ns, st.st_ctime_ns):
         raise ValueError("receipt changed during read")
+    if identities is not None and st.st_ino:
+        identities.append((st.st_dev, st.st_ino))
     return data, st.st_mtime
 
 
@@ -142,9 +144,9 @@ def _background_verifier(primary, tasks):
     return verifier
 
 
-def _background_exit(path, record, started, now):
+def _background_exit(path, record, started, now, identities=None):
     try:
-        raw, mtime = _owned_bytes(path, 4096)
+        raw, mtime = _owned_bytes(path, 4096, identities)
     except FileNotFoundError:
         return None
     if not started <= mtime <= now + 5:
@@ -283,7 +285,8 @@ def _background_counts(record, target):
 
 
 def _read_background(spec, row, now, tasks):
-    raw, mtime = _owned_bytes(spec["file"], 1024 * 1024)
+    identities = []
+    raw, mtime = _owned_bytes(spec["file"], 1024 * 1024, identities)
     receipt = json.loads(raw)
     expected = spec["expected"]
     if not isinstance(receipt, dict) or not isinstance(expected, dict) or "started_utc" not in expected:
@@ -326,7 +329,7 @@ def _read_background(spec, row, now, tasks):
         failure = original_exit[1]
     if verifier is None and spec.get("exitFile"):
         try:
-            exit_record = _background_exit(spec["exitFile"], receipt, started, now)
+            exit_record = _background_exit(spec["exitFile"], receipt, started, now, identities)
         except (OSError, ValueError, TypeError, KeyError, OverflowError, RecursionError):
             if row["state"] != "failed":
                 raise
@@ -336,10 +339,15 @@ def _read_background(spec, row, now, tasks):
         if code is not None and code != 0 and row["state"] != "failed":
             row.update(state="failed", note="后台任务以非零状态退出")
 
+    if len(identities) == 2:
+        # Bind proof to the actual open handles, including across remote probes.
+        row["_retryFiles"] = [hashlib.sha256(repr(key).encode()).hexdigest() for key in identities]
     row.update(_background_counts(receipt, spec.get("total")))
     if row["state"] == "failed":
         if not exit_invalid and code != 0:
             row["retryFailureAt"] = max(stamp, exit_record[1]) if exit_record else stamp
+            if exit_record is not None:
+                row["_retryExitAt"] = exit_record[1]
         return
     if status in ("complete", "completed", "success", "succeeded"):
         if row.get("done") != row.get("total"):
@@ -359,6 +367,8 @@ def _read_background(spec, row, now, tasks):
         row.update(state="completed", note="后台任务完成凭据已核实")
         if not spec.get("exitFile") or (code == 0 and exit_record[1] >= stamp):
             row["retryCompletionVerified"] = True
+            if exit_record is not None:
+                row["_retryExitAt"] = exit_record[1]
         if spec.get("manifest"):
             return dict(row=row, receipt=receipt, started=started, digest=digest, exit=exit_record,
                         failure=failure, verifier=verifier)

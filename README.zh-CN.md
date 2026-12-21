@@ -6,9 +6,11 @@
 
 补跑关系已确认、续跑正常时，桌面端会折叠旧失败，在当前作业上用黄色显示**已恢复运行**，保留进度和剩余时间。再次失败会重新标红并按设置提醒。参见[补跑配置](docs/retries.md)。
 
+后台补跑即使漏填了前一次任务的编号，也可以凭共同工作标识和独立退出记录，在补跑成功后自动消警。[查看匹配条件](docs/retries.md#automatic)。
+
 提前排队的保底作业也能识别。接手后有新进度才会折叠旧告警。[接力与简报去重配置](docs/retries.md#handoffs)。
 
-## 0.7.3 下载与快速开始
+## 0.7.4 下载与快速开始
 
 下载最新版本：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
 

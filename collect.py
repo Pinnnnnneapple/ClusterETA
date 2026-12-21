@@ -523,11 +523,28 @@ def _same_background_work(old, new):
             and _matches(new_work, old_work))
 
 
-def _background_retry_pair(old_task, new_task, old, new, observations, history, now):
+def _background_retry_scope(task):
+    """Use a configured batch unit or a receipt-bound work digest, never a display name."""
+    project, unit = task.get("project"), task.get("retryUnit")
+    if not isinstance(project, str) or not project.strip():
+        return None
+    if isinstance(unit, str) and unit.strip():
+        return (project, "unit", unit)
+    expected, purpose = task.get("expected"), task.get("purpose")
+    if not isinstance(expected, dict) or not isinstance(purpose, str) or not purpose.strip():
+        return None
+    work = _background_work_fields(expected)
+    if not any(_background_hash(work.get(key)) for key in ("input_sha256", "work_sha256", "batch_sha256")):
+        return None
+    return (project, "work", task["script"], tuple(task["args"]), purpose, json.dumps(work, sort_keys=True))
+
+
+def _background_retry_pair(old_task, new_task, old, new, observations, history, now, *, inferred=False):
     old_expected, new_expected = old_task.get("expected"), new_task.get("expected")
     old_start, new_start = _background_binding(old_expected), _background_binding(new_expected)
     if (old_start is None or new_start is None or old["state"] != "failed"
-            or old_expected["host"] != new_expected["host"] or old_expected["pid"] == new_expected["pid"]
+            or old_expected["host"] != new_expected["host"]
+            or old_expected["pid"] == new_expected["pid"]
             or old.get("attempt") != _background_attempt(old_expected)
             or new.get("attempt") != _background_attempt(new_expected)
             or not old.get("notifyProject") or old["notifyProject"] != new.get("notifyProject")
@@ -541,8 +558,23 @@ def _background_retry_pair(old_task, new_task, old, new, observations, history, 
         return False
     old_evidence = observations[old["id"]]
     new_evidence = observations[new["id"]]
-    failure = old_evidence.get("retryFailureAt")
     stamp = new.get("stamp")
+    if inferred:
+        # A failure report can be backfilled after the next launch. Its own
+        # nonzero exit must still predate that launch.
+        files = [evidence.get("_retryFiles") for evidence in (old_evidence, new_evidence)]
+        if not all(isinstance(pair, list) and len(pair) == 2 and all(map(_background_hash, pair))
+                   for pair in files) or len(set(files[0] + files[1])) != 4:
+            return False
+        old_exit, new_exit = (evidence.get("_retryExitAt") for evidence in (old_evidence, new_evidence))
+        return (new["state"] == "completed" and len(paths) == 4 and "total" in new
+                and old_task.get("project") == new_task.get("project") == old["notifyProject"]
+                and (old_task.get("total") is None or old["total"] == old_task["total"])
+                and new.get("done") == new["total"] and new_evidence.get("retryCompletionVerified") is True
+                and all(type(value) in (int, float) for value in (old_exit, new_exit, stamp))
+                and old_start <= old_exit < new_start <= stamp <= new_exit <= now
+                and old_start <= old.get("stamp", 0) <= stamp)
+    failure = old_evidence.get("retryFailureAt")
     if (type(failure) not in (int, float) or type(stamp) not in (int, float)
             or not old_start <= old.get("stamp", 0) <= failure < new_start <= stamp <= now):
         return False
@@ -563,8 +595,15 @@ def _link_background_retries(tasks, jobs, observations, history, now):
     by_id = {task["id"]: (task, row) for task, row in zip(tasks, jobs) if ids[task["id"]] == 1}
     claims = Counter(task["retryOf"] for task in tasks if isinstance(task.get("retryOf"), str))
     pairs = []
+    reserved = set(claims)
+    scopes = {}
     for task, row in zip(tasks, jobs):
+        scope = _background_retry_scope(task)
+        if scope is not None:
+            scopes.setdefault(scope, []).append((task, row))
         parent = task.get("retryOf")
+        if "retryOf" in task:
+            reserved.add(task["id"])
         if not isinstance(parent, str) or parent not in by_id or claims[parent] != 1 or task["id"] not in by_id:
             continue
         old_task, old = by_id[parent]
@@ -572,6 +611,13 @@ def _link_background_retries(tasks, jobs, observations, history, now):
             if row["state"] == "failed":
                 row["retryFailureAt"] = observations[row["id"]]["retryFailureAt"]
             pairs.append((old, row))
+    for peers in scopes.values():
+        if len(peers) != 2 or any(task["id"] in reserved or task["id"] not in by_id for task, _ in peers):
+            continue
+        (old_task, old), (new_task, new) = peers if peers[0][1]["state"] == "failed" else reversed(peers)
+        if new["state"] == "completed" and _background_retry_pair(
+                old_task, new_task, old, new, observations, history, now, inferred=True):
+            pairs.append((old, new))
     apply_retry_links(pairs)
 
 

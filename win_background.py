@@ -66,7 +66,7 @@ def _file_version(info):
     return info[:2] + info[3:]
 
 
-def owned_bytes(path, limit):
+def owned_bytes(path, limit, identities=None):
     if (not path.is_absolute() or not re.fullmatch(r"[A-Za-z]:", path.drive) or len(path.parts) < 2
             or any(part.endswith((" ", ".")) or ":" in part or PureWindowsPath(part).is_reserved()
                    for part in path.parts[1:])):
@@ -87,6 +87,8 @@ def owned_bytes(path, limit):
             after = win32file.GetFileInformationByHandle(handle)
             if error or len(data) != size or _file_version(after) != _file_version(info) or _file_sid(handle) != owner:
                 raise ValueError("receipt changed during read")
+            if identities is not None and (info[8] or info[9]):
+                identities.append((info[4], info[8], info[9]))
             return data, info[3].timestamp()
     except pywintypes.error:
         raise OSError("Windows receipt could not be verified") from None
