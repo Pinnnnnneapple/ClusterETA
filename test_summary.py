@@ -29,7 +29,7 @@ class SummaryTests(unittest.TestCase):
         self.live = dict(NEW, state="running", cwd="/work/example", done=71.0, total=120.0,
                          stamp=NOW - 30)
 
-    def collect(self, rows=None, *, bindings=None, metrics=None, age=60, history=None):
+    def collect(self, rows=None, *, bindings=None, metrics=None, age=60, history=None, **options):
         self.write_config(self.bindings if bindings is None else bindings)
         bjt = datetime.timezone(datetime.timedelta(hours=8))
         stamp = datetime.datetime.fromtimestamp(NOW - age, bjt).strftime("%Y-%m-%d %H:%M:%S BJT")
@@ -45,7 +45,9 @@ class SummaryTests(unittest.TestCase):
             return copy.deepcopy([self.failed, self.live] if rows is None else rows)
 
         with patch.object(collect.time, "time", return_value=NOW):
-            return collect.snapshot(load_config(self.config), {} if history is None else history, fetch)
+            config = load_config(self.config)
+            config["summaries"][0].update(options)
+            return collect.snapshot(config, {} if history is None else history, fetch)
 
     def write_config(self, bindings):
         config = dict(hosts=[HOST], summaries=[dict(name="Report", file=self.summary.name,
@@ -54,6 +56,65 @@ class SummaryTests(unittest.TestCase):
 
     def ids(self, result):
         return [job["id"] for job in result["jobs"]]
+
+    def test_batch_archive_and_pending_siblings(self):
+        metric = dict(completed=0, total=4, state="unverified", running_verified=False)
+        metrics = dict(past=dict(metric, attempt="prior"), next_step=dict(metric, attempt="live"),
+                       live=dict(metric, attempt="live", running_verified=True),
+                       review=dict(metric, completed=4, state="produced_awaiting_review"),
+                       failed=dict(metric, state="failed"), accepted=dict(metric, completed=4, state="accepted"))
+        self.assertEqual(self.collect([], bindings={}, metrics=metrics)["jobs"][0]["state"], "unknown")
+        rows = self.collect([], bindings={}, metrics=metrics, singleActiveBatch=True)["jobs"]
+        self.assertEqual({r["name"]: r["state"] for r in rows}, dict(
+            past="archived", next_step="pending", live="running", review="review",
+            failed="failed", accepted="completed"))
+        self.assertTrue(all("eta" not in r for r in rows))
+
+    def test_inactivity_and_old_stalls_are_not_retirement_evidence(self):
+        item = dict(completed=0, total=2, state="unverified", running_verified=False, attempt="one")
+        items = dict(old=item, blocked=dict(item, state="stalled"))
+        for age, states in [(60, ["unknown", "stalled"]), (1800, ["stale", "stale"])]:
+            rows = self.collect([], bindings={}, metrics=items, age=age, singleActiveBatch=True)["jobs"]
+            self.assertEqual([r["state"] for r in rows], states)
+        items.update(a=dict(item, attempt="a", running_verified=True),
+                     b=dict(item, attempt="b", running_verified=True))
+        rows = self.collect([], bindings={}, metrics=items, singleActiveBatch=True)["jobs"]
+        self.assertNotIn("archived", [r["state"] for r in rows])
+
+    def test_retirement_survives_expiry_and_metric_rotation(self):
+        previous = dict(completed=1, total=4, state="unverified", running_verified=False, attempt="v1")
+        live = dict(previous, attempt="v2", running_verified=True)
+        metrics = dict(prior=previous, current=live)
+        self.collect([], bindings={}, metrics=metrics)
+        source = dict(file=str(self.summary), name="Report", singleActiveBatch=True)
+        clock = {}
+        def states(time):
+            return {row["name"]: row["state"] for row in collect.local_rows(source, time, clock)}
+        self.assertEqual(states(NOW)["prior"], "archived")
+        self.assertEqual(states(NOW + 1800), dict(prior="archived", current="stale"))
+        self.collect([], bindings={}, metrics=dict(current=live), age=10)
+        self.assertEqual(states(NOW + 1801)["prior"], "archived")
+        self.collect([], bindings={}, metrics=dict(prior=dict(previous, running_verified=True)), age=1)
+        self.assertEqual(states(NOW), dict(prior="running"))
+
+    def test_cadence_uses_distinct_publications(self):
+        clock = {}
+        for i in range(4):
+            ts = NOW + i * 3600
+            ttl = collect._report_ttl({}, ts, ts, clock)
+            self.assertEqual(collect._report_ttl({}, ts, ts + 10, clock), ttl)
+        self.assertEqual(ttl, 7200)
+        self.assertEqual(collect._report_ttl({}, ts - 1, ts, clock), 0)
+        self.assertEqual(collect._report_ttl({}, ts + 1, ts, clock), 0)
+        self.assertEqual(collect._report_ttl(dict(intervalSeconds=43200), ts, ts, clock), 86400)
+
+    def test_report_replacement_needs_pinned_ids_and_acceptance(self):
+        source = dict(replacements=[dict(failed="original", failedId="1", retry="new", retryId="2")])
+        data = dict(original=dict(state="failed", total=4, job_id=1),
+                    new=dict(state="accepted", completed=4, total=4, job_id=2))
+        self.assertEqual(collect._report_recoveries(source, data), {"original": "@new"})
+        for changes in (dict(job_id="3"), dict(completed=3), dict(state="produced_awaiting_review")):
+            self.assertFalse(collect._report_recoveries(source, dict(data, new=dict(data["new"], **changes))))
 
     def test_hide_stale_retry_and_live_attempt_summaries_with_offsets(self):
         bindings = dict(cycles=self.bindings["cycles"],

@@ -27,6 +27,18 @@ class GroupsTest(unittest.TestCase):
         self.assertEqual(snapshot["errors"], [])
         return {row["id"]: row for row in snapshot["jobs"]}
 
+    def test_observed_terminal_members_do_not_imply_acceptance(self):
+        spec = host(groups=[dict(name="Trial", jobIds=["1", "2"], controllerIds=["3"])])
+        for result in ("completed", "failed"):
+            rows = self.poll(spec, [job("1", state="completed"), job("2", state=result),
+                                    job("3", state="completed")])
+            self.assertEqual(rows["@group:Trial"]["state"], "ended")
+            self.assertNotIn("notifyTerminalVerified", rows["@group:Trial"])
+            self.assertEqual(rows["2"]["state"], result)
+        self.assertEqual(self.poll(spec, [job("3", state="failed")])["@group:Trial"]["state"], "unknown")
+        rows = self.poll(host(), [job("22_1", state="failed"), job("22_2", state="completed")])
+        self.assertEqual(rows["@array:22"]["state"], "ended")
+
     def test_array_children_keep_their_exact_ids_and_states(self):
         for scheduler, base, workers, aggregate in (
             ("slurm", "123", ["123_0", "123_12"], "123_[1-9:2]"),

@@ -146,12 +146,54 @@ def collection_lock(path):
         os.close(fd)
 
 
-def local_rows(source, now=None):
+def _report_ttl(source, ts, now, clock):
+    # Learn from distinct publications, not desktop polls. Ignore missed days
+    # and clock regressions. Never extend scheduler or ETA sample freshness.
+    last = clock.get("last", 0)
+    if not 0 < ts <= now or ts < last:
+        return 0
+    if ts > last:
+        if last and ts - last <= 86400:
+            clock["gaps"] = (clock.get("gaps", []) + [ts - last])[-5:]
+        elif last:
+            clock.pop("gaps", None)
+        clock["last"] = ts
+    gaps = clock.get("gaps", [])
+    expected = source.get("intervalSeconds", statistics.median(gaps) if len(gaps) >= 3 else 0)
+    return max(FRESH_SECONDS, min(172800, 2 * expected))
+
+
+def _report_recoveries(source, payload):
+    recovered = {}
+    for link in source.get("replacements", []):
+        old, new = (payload.get(link[key]) for key in ("failed", "retry"))
+        if (isinstance(old, dict) and isinstance(new, dict) and old.get("state") == "failed"
+                and new.get("state") in ("accepted", "verified")
+                and all(type(v.get("job_id")) in (str, int) and str(v["job_id"]) == link[k]
+                        for v, k in ((old, "failedId"), (new, "retryId")))
+                and type(new.get("completed")) is type(new.get("total")) is int
+                and new["completed"] == new["total"] == old.get("total")
+                and new.get("running_verified") is not True and old.get("running_verified") is not True):
+            recovered[link["failed"]] = "@" + link["retry"]
+    return recovered
+
+
+def local_rows(source, now=None, clock=None):
     """Import an existing project summary, never invoke its collector."""
     payload = json.loads(Path(source["file"]).expanduser().read_text(encoding="utf-8-sig"))
     stamp = datetime.datetime.strptime(payload["checked_bjt"], "%Y-%m-%d %H:%M:%S BJT")
     ts = stamp.replace(tzinfo=datetime.timezone(datetime.timedelta(hours=8))).timestamp()
     now = time.time() if now is None else now
+    clock = {} if clock is None else clock
+    ttl = _report_ttl(source, ts, now, clock)
+    archive = clock.setdefault("archive", {}) if source.get("singleActiveBatch") else {}
+    present = set()
+    live = {v["attempt"] for v in payload.values() if isinstance(v, dict)
+            and isinstance(v.get("attempt"), str) and v["attempt"].strip()
+            and v.get("running_verified") is True and v.get("state") in (None, "running", "unverified")
+            and type(v.get("completed")) is type(v.get("total")) is int
+            and 0 <= v["completed"] < v["total"]} if now - ts < ttl else set()
+    recovered = _report_recoveries(source, payload) if ttl else {}
     for name, data in payload.items():
         if not isinstance(data, dict) or "total" not in data:
             continue
@@ -160,18 +202,61 @@ def local_rows(source, now=None):
             continue
         status = data.get("state")
         verified = status in ("accepted", "verified", "complete", "completed")
-        state = ("completed" if verified and done == total else
-                 "stale" if not 0 <= now-ts < FRESH_SECONDS else
-                 "running" if data.get("running_verified") is True else "unknown")
+        running, attempt = data.get("running_verified"), data.get("attempt")
+        key = json.dumps([name, attempt], ensure_ascii=False) if isinstance(attempt, str) else None
+        present.add(key)
+        if not ttl:
+            state = "stale"
+        elif name in recovered:
+            state = "resolved"
+        elif status == "failed":
+            state = "failed"
+        elif verified and done == total:
+            state = "completed"
+        elif status == "archived" and running is not True:
+            state = "archived"
+        elif status in ("produced_awaiting_review", "awaiting_review", "review"):
+            state = "review"
+        elif (status == "unverified" and running is False and isinstance(attempt, str)
+              and attempt.strip() and name not in source.get("bindings", {})
+              and source.get("singleActiveBatch") is True and attempt not in live
+              and (len(live) == 1 or (key in archive and not live))):
+            state = "archived"
+        elif done == total and running is not True and status in (None, "unverified"):
+            state = "review"
+        elif now - ts >= ttl:
+            state = "stale"
+        elif status in ("queued", "pending", "stalled", "paused"):
+            state = status
+        elif (status == "unverified" and running is False and done == 0
+              and isinstance(attempt, str) and attempt in live):
+            state = "pending"
+        else:
+            state = "running" if running is True and not verified else "unknown"
         row = dict(host=source["name"], id="@"+name, name=name, state=state,
                    done=done, total=total, stamp=ts, attempt=str(data.get("attempt", "")),
                    note="项目简报 · %d/%d · %s" % (done,total,payload["checked_bjt"]))
+        if name in recovered:
+            row["resolvedBy"] = recovered[name]
+        if state == "archived":
+            row["note"] += " · " + ("已归档" if status == "archived" else "未核实运行，保留原记录")
         if (name in source.get("bindings", {}) and done < total
                 and state in ("running", "stale") and 0 < ts <= now
                 and (status in (None, "running", "stale")
                      or status == "unverified" and data.get("running_verified") is True)):
             row["_boundSummary"] = True
+        if ttl and key and attempt.strip() and source.get("singleActiveBatch"):
+            if state == "archived":
+                archive[key] = dict(row)
+            else:
+                archive.pop(key, None)
         yield row
+    # Keep one local record for each retired metric and batch even when the
+    # next publication drops that key. A returning live row always wins.
+    for key, previous in archive.items():
+        if key not in present:
+            token = hashlib.sha256(key.encode()).hexdigest()
+            yield dict(previous, id="@archive:" + token)
 
 
 def _healthy_summary_progress(row, history, now, cycles):
@@ -842,13 +927,26 @@ def snapshot(config, db, fetch=remote):
     for source in summaries:
         try:
             now = time.time()
-            rows = list(local_rows(source, now))
+            key = json.dumps([source["name"], source["file"]], ensure_ascii=False)
+            clock = db.setdefault("reportClocks", {}).setdefault(key, {})
+            rows = list(local_rows(source, now, clock))
             for row in rows:
                 label_job(row, {})
                 row["notifyProject"] = source["name"]
             notes = [r["note"] for r in rows]
-            enrich(rows, db.setdefault("summary:"+source["name"], {}), now)
+            # A slower publishing cadence keeps the report visible but cannot
+            # make an old counter into a fresh ETA or a repeated stall sample.
+            samples = []
+            for row in rows:
+                if row["state"] == "stalled" or (row["state"] == "running" and now-row["stamp"] >= FRESH_SECONDS):
+                    _progress_fraction(row)
+                    no_eta(row, "stalled" if row["state"] == "stalled" else "insufficient_samples")
+                else:
+                    samples.append(row)
+            enrich(samples, db.setdefault("summary:"+source["name"], {}), now)
             for r, note in zip(rows, notes):
+                if r.get("note") == note:
+                    r.pop("note")
                 r["note"] = note + (" · "+r["note"] if r.get("note") else "")
                 if (r.pop("_boundSummary", False) and r["state"] in ("running", "stale")
                         and _summary_superseded(r, source["bindings"][r["name"]],

@@ -387,6 +387,58 @@ class WindowsUI(unittest.TestCase):
         monitor.floating.render(snapshot, False, False, "", now)
         self.assert_float_title(monitor.floating.rows[0][1], "Sensitivity", f"{parent['name'].strip()} · Wind study")
 
+    def test_historical_states_have_labels_without_estimates_and_can_be_searched(self):
+        details = self.monitor().details
+        now = time.time()
+        states = ("archived", "ended", "review", "pending")
+        jobs = [dict(host="Orion", id=state, name=state, state=state, eta=600,
+                     note="未核实运行，保留原记录" if state == "archived" else "") for state in states]
+        snapshot = {"updated": now, "jobs": jobs, "errors": []}
+        for zh, labels in ((False, ("Archived", "Ended", "Pending review", "Pending")),
+                           (True, ("已归档", "已结束", "待验收", "待启动"))):
+            with self.subTest(zh=zh):
+                details.render(stale_snapshot(snapshot), zh, False, False, "", False, now)
+
+                def index(state):
+                    return details.proxy.mapFromSource(details.model.index_for(("Orion", state)))
+
+                self.assertFalse(index("archived").isValid())
+                for state, label in zip(states[1:], labels[1:]):
+                    row = index(state)
+                    self.assertEqual(row.data(), label)
+                    self.assertEqual(row.siblingAtColumn(6).data(), "—")
+                    self.assertFalse(estimate_details(jobs[states.index(state)], 600, 0, zh))
+                self.assertEqual(details.metrics[2][1].text(), "0")
+                details.search.setText("archived")
+                self.assertEqual(index("archived").data(), labels[0])
+                details.search.clear()
+                details.archive_filter.setCurrentIndex(1)
+                self.assertEqual(details.proxy.rowCount(), 1)
+                self.assertEqual(index("archived").data(), labels[0])
+                note = "未核实运行，保留原记录" if zh else "Run unverified. Original record retained"
+                self.assertEqual(details.job_notes.text(), note)
+                details.archive_filter.setCurrentIndex(0)
+                self.assertFalse(index("archived").isValid())
+
+    def test_float_orders_confirmed_issues_active_work_and_review(self):
+        floating = self.monitor().floating
+        now = time.time()
+        states = ("archived", "paused", "pending", "completed", "resolved", "handled", "ended",
+                  "unknown", "stale", "review", "queued", "running")
+        jobs = [dict(host="Orion", id=state, name=state, project=state, state=state) for state in states]
+        jobs[7]["id"], jobs[8]["id"] = "@unknown", "@stale"
+        group = dict(host="Orion", id="@group:ended", name="Issue group", role="group", state="ended")
+        stalled = dict(host="Orion", id="42", name="stalled", role="worker", state="stalled", parentId=group["id"])
+        orphan = dict(stalled, id="43", name="orphan", project="orphan", parentId="@group:missing", state="failed")
+        snapshot = {"updated": now, "jobs": [*jobs, group, stalled, orphan], "errors": []}
+        floating.render(snapshot, False, False, "", now)
+        self.assertEqual([row[1].text().split(" · ")[0] for row in floating.rows], ["orphan", "Issue group", "running"])
+        self.assertEqual(floating.summary.property("fullText"), "5 jobs · 2 need attention")
+        floating.render(dict(snapshot, jobs=jobs), False, False, "", now)
+        self.assertEqual([row[1].text().split(" · ")[0] for row in floating.rows], ["running", "queued", "review"])
+        floating.render(dict(snapshot, jobs=jobs[:-3]), False, False, "", now)
+        self.assertTrue(all(row[0].isHidden() for row in floating.rows))
+
     def test_estimate_sources_countdown_range_and_unknown_reasons(self):
         monitor = self.monitor()
         now = time.time()

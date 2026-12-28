@@ -66,6 +66,7 @@ extension AppDelegate {
             do {
                 try await checkHistory()
                 try await checkRetries()
+                try await checkStatusViews()
                 await AppDelegate().checkWindows()
                 exit(0)
             } catch {
@@ -74,6 +75,62 @@ extension AppDelegate {
             }
         }
         app.run()
+    }
+
+    @MainActor static func checkStatusViews() async throws {
+        let fixture = URL(fileURLWithPath: fixturePath!)
+        let original = try Data(contentsOf: fixture)
+        defer { try? original.write(to: fixture) }
+        var snapshot = try JSONSerialization.jsonObject(with: original) as! [String: Any]
+        func row(_ id: String, _ state: String, group: Bool = false, parent: String? = nil) -> [String: Any] {
+            var job: [String: Any] = ["host": "test", "id": id, "name": id, "state": state,
+                                      "eta": 60, "etaReason": "inactive"]
+            if group { job["role"] = "group" }
+            if let parent {
+                job["parentId"] = parent
+                job["role"] = "worker"
+            }
+            return job
+        }
+        snapshot["jobs"] = [
+            row("@active", "running", group: true), row("@ended-parent", "ended", group: true),
+            row("child-failed", "failed", parent: "@ended-parent"), row("child-unknown", "unknown", parent: "@active"),
+            row("orphan-stalled", "stalled", parent: "@missing"), row("standalone-failed", "failed"),
+            row("@standalone-stale", "stale"), row("@standalone-unknown", "unknown"),
+            row("@archive", "archived"), row("@review", "review", group: true), row("@finished", "ended", group: true),
+            row("@pending", "pending", parent: "@active"), row("queued", "queued"), row("paused", "paused"),
+            row("done", "completed"), row("handled", "handled"), row("resolved", "resolved"),
+        ]
+        try JSONSerialization.data(withJSONObject: snapshot).write(to: fixture)
+        let monitor = Monitor(isDemo: false)
+        monitor.refresh()
+        while monitor.collecting { await Task.yield() }
+        let all = Dictionary(uniqueKeysWithValues: monitor.jobs.map { ($0.id, $0) })
+        let sections = Dictionary(uniqueKeysWithValues: monitor.sections.map { ($0.job.id, $0) })
+        let archive = sections["@archive"]!
+        precondition(archive.matchingChildren(needle: "", filter: .all) == nil)
+        precondition(archive.matchingChildren(needle: "archive", filter: .all) != nil)
+        precondition(archive.matchingChildren(needle: "", filter: .archived) != nil)
+        precondition(archive.matchingChildren(needle: "missing", filter: .archived) == nil)
+        for (id, state, zh, en) in [
+            ("@archive", JobState.archived, "已归档", "Archived"),
+            ("@review", .review, "待验收", "Pending review"),
+            ("@finished", .ended, "已结束", "Ended"),
+            ("@pending", .pending, "待启动", "Pending"),
+        ] {
+            let job = all[id]!
+            precondition(job.status == state && job.stateLabel == tr(zh, en))
+            precondition(job.remainingSeconds == nil && job.estimateUnavailable == nil)
+            precondition(job.markedStale().status == state && !Filter.attention.includes(job))
+            precondition(!Filter.completed.includes(job) && Filter.all.includes(job) == (state != .archived))
+        }
+        let compact = monitor.compactJobs
+        precondition(Set(compact.prefix(2).map(\.job.id)) == ["@ended-parent", "standalone-failed"])
+        precondition(compact.dropFirst(2).map(\.job.id) == ["orphan-stalled", "@active", "queued", "@review"])
+        precondition(sections["@ended-parent"]?.compactAlertCount == 1)
+        precondition(sections["@active"]?.compactAlertCount == 0)
+        precondition(sections["@active"]?.matchingChildren(needle: "", filter: .all)?.contains { $0.status == .pending } == true)
+        print("PASS archive filter and search, distinct inactive states, and compact issue ordering")
     }
 
     @MainActor static func checkRetries() async throws {

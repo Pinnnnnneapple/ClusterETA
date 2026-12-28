@@ -530,6 +530,8 @@ def link_groups(rows, host):
             parent_id, name, role = matches[0]
             candidates[(parent_id, name)].append((row, role, index))
 
+    expected_ids = {"@group:" + rule["name"]: set(rule.get("jobIds", [])) | set(rule.get("controllerIds", []))
+                    for rule in rules if "name" in rule}
     auto_parents = set()
     for base, members in arrays.items():
         parent_id = "@array:" + base
@@ -552,8 +554,12 @@ def link_groups(rows, host):
                 or (parent_id in auto_parents and len(inferred) > 1)):
             continue
         if parent is None:
-            states = {row["state"] for row, _, _ in members}
-            state = next((s for s in ("running", "queued", "paused") if s in states), "unknown")
+            # This describes observed members only. Accounting can omit older
+            # children, so never declare the workload accepted or notify twice.
+            states = {row["state"] for row, _ in children}
+            missing = expected_ids.get(parent_id, set()) - {row["id"] for row, _ in children}
+            fallback = "ended" if not missing and states <= {"completed", "failed", "resolved"} else "unknown"
+            state = next((s for s in ("running", "queued", "paused", "stalled") if s in states), fallback)
             projects = explicit or inferred
             parent = dict(id=parent_id, host=host["name"], name=name, state=state, role="group",
                           project=next(iter(projects)) if len(projects) == 1 else name, purpose="作业组")

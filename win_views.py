@@ -10,7 +10,7 @@ from pathlib import Path
 from PySide6.QtCore import QAbstractItemModel, QModelIndex, QPoint, QSignalBlocker, QSortFilterProxyModel, Qt, Signal
 from PySide6.QtGui import QColor, QFont, QIcon, QPalette
 from PySide6.QtWidgets import (
-    QAbstractItemView, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
+    QAbstractItemView, QComboBox, QFrame, QGridLayout, QHBoxLayout, QHeaderView, QLabel,
     QLineEdit, QMenu, QProgressBar, QPushButton, QSizePolicy, QTreeView, QVBoxLayout, QWidget,
 )
 
@@ -24,14 +24,20 @@ STATES = {
     "stalled": ("停滞", "Stalled", "#975200", "#f4b563"),
     "running": ("运行中", "Running", "#087466", "#61d9c3"),
     "queued": ("排队中", "Queued", "#245ab0", "#92b9ff"),
+    "review": ("待验收", "Pending review", "#816500", "#f3cc59"),
+    "pending": ("待启动", "Pending", "#526478", "#a0b3c7"),
     "paused": ("已暂停", "Paused", "#7446a8", "#d3b1ff"),
     "stale": ("状态过期", "Stale", "#526478", "#a0b3c7"),
     "unknown": ("未知", "Unknown", "#526478", "#a0b3c7"),
     "completed": ("已完成", "Completed", "#257141", "#8bdd9f"),
+    "ended": ("已结束", "Ended", "#526478", "#a0b3c7"),
+    "archived": ("已归档", "Archived", "#526478", "#a0b3c7"),
     "resolved": ("已解决", "Resolved", "#526478", "#a0b3c7"),
     "handled": ("已处理", "Handled", "#526478", "#a0b3c7"),
 }
 STATE_ORDER = {state: order for order, state in enumerate(STATES)}
+INACTIVE_REPORT_STATES = {"archived", "ended", "pending", "review"}
+COMPACT_PRIORITY = {"failed": 0, "stalled": 1, "running": 2, "queued": 3, "review": 4}
 RECOVERED = ("已恢复运行", "Running after retry", "#816500", "#f3cc59")
 DIAGNOSTICS = {
     "连接超时": "Connection timed out", "SSH 连接失败": "SSH connection failed",
@@ -50,6 +56,7 @@ DIAGNOSTICS = {
     "本轮耗时超过近期中位数，等待新记录": "Cycle taking longer than usual; waiting for an update",
     "可能超时": "May time out", "预计耗时超过申请时限": "Forecast exceeds the time limit",
     "未检测到新进度": "No new progress", "已恢复并通过验收": "Recovered and verified",
+    "未核实运行，保留原记录": "Run unverified. Original record retained", "已归档": "Archived",
 }
 DIAGNOSTIC_FORMATS = (
     (r"上次更新 (.+)", r"Last update \1"), (r"已发布 ([0-9/]+) 轮", r"Published \1 cycles"),
@@ -141,17 +148,31 @@ def attention(job):
     return state_of(job) in {"failed", "stalled", "stale", "unknown"}
 
 
+def compact_priority(job):
+    state = state_of(job)
+    if state == "stale" and job.get("_staleFailure"):
+        return COMPACT_PRIORITY["failed"]
+    return COMPACT_PRIORITY.get(state)
+
+
+def compact_issue(job):
+    priority = compact_priority(job)
+    return priority is not None and priority < COMPACT_PRIORITY["running"]
+
+
 def is_group(job):
     return job["id"].startswith("@") and job.get("role") == "group"
 
 
 def partition_jobs(jobs):
     children = {job_key(job): [] for job in jobs if is_group(job)}
+    archived_groups = {job_key(job) for job in jobs if is_group(job) and state_of(job) == "archived"}
     roots = []
     for job in jobs:
         parent_id = job.get("parentId")
         parent = (job["host"], parent_id) if isinstance(parent_id, str) else None
-        if parent in children and not is_group(job):
+        if parent in children and not is_group(job) and (
+                parent not in archived_groups or state_of(job) == "archived"):
             children[parent].append(job)
         else:
             roots.append(job)
@@ -175,7 +196,8 @@ def parse_snapshot(data):
 def stale_snapshot(snapshot):
     jobs = []
     for job in snapshot["jobs"]:
-        row = dict(job, state="stale", eta=None, eta_spread=None, etaSource=None, etaReason="stale")
+        state = job["state"] if job["state"] in INACTIVE_REPORT_STATES else "stale"
+        row = dict(job, state=state, eta=None, eta_spread=None, etaSource=None, etaReason="stale")
         for field in ("recoveringBy", "recoveringFrom", "_retryHidden", "_retryRunning"):
             row.pop(field, None)
         if job["state"] == "failed" and not job.get("resolvedBy"):
@@ -254,6 +276,9 @@ def duration(seconds, zh):
 
 
 def estimate_details(job, eta, age, zh):
+    state = state_of(job)
+    if state in INACTIVE_REPORT_STATES or state in {"completed", "failed", "resolved", "handled"}:
+        return ""
     if eta is not None:
         source = job.get("etaSource")
         parts = [tr(zh, *ETA_SOURCES[source])] if isinstance(source, str) and source in ETA_SOURCES else []
@@ -266,9 +291,6 @@ def estimate_details(job, eta, age, zh):
                 parts.append(tr(zh, f"范围 {start}–{end}", f"Range {start}–{end}"))
         return " · ".join(parts)
 
-    state = state_of(job)
-    if state in {"completed", "failed", "resolved", "handled"}:
-        return ""
     reason = job.get("etaReason")
     if job["state"] == "stale" or not 0 <= age <= FRESH_SECONDS:
         reason = "stale"
@@ -421,8 +443,9 @@ def group_lines(job, children, zh, updated, now, max_units, *, compact=False):
         states = [state_of(child) for child in workers]
         queued, failed = states.count("queued"), states.count("failed")
         lines.append(tr(zh, f"{queued} 排队 · {failed} 失败", f"{queued} queued · {failed} failed"))
-    alerts = sum(attention(child) and state_of(child) != "failed" for child in workers)
-    alerts += sum(attention(child) for child in children if child.get("role") not in ("worker", "controller"))
+    needs_attention = compact_issue if compact else attention
+    alerts = sum(needs_attention(child) and state_of(child) != "failed" for child in workers)
+    alerts += sum(needs_attention(child) for child in children if child.get("role") not in ("worker", "controller"))
     controllers = sorted({state_of(child) for child in children if child.get("role") == "controller"},
                          key=STATE_ORDER.__getitem__)
     activity = []
@@ -670,18 +693,29 @@ class JobsProxy(QSortFilterProxyModel):
     def __init__(self, parent):
         super().__init__(parent)
         self.query = ""
+        self.archive_only = False
         self.setSortRole(JobsModel.sort_role)
         self.setRecursiveFilteringEnabled(True)
-        self.setAutoAcceptChildRows(True)
 
-    def set_query(self, query):
+    def set_filter(self, query, archive_only):
         self.query = query.strip().casefold()
+        self.archive_only = archive_only
         self.invalidateFilter()
 
     def filterAcceptsRow(self, row, parent):
         model = self.sourceModel()
         job = model.job_at(model.index(row, 0, parent))
-        return not self.query or any(self.query in value.casefold() for value in (
+        archived = state_of(job) == "archived"
+        if self.archive_only and not archived:
+            return False
+        if not self.query:
+            return self.archive_only or not archived
+        return self.matches(row, parent) or (parent.isValid() and self.matches(parent.row(), parent.parent()))
+
+    def matches(self, row, parent):
+        model = self.sourceModel()
+        job = model.job_at(model.index(row, 0, parent))
+        return any(self.query in value.casefold() for value in (
             *[str(model.data(model.index(row, col, parent))) for col in range(len(COLUMNS))],
             job["name"], str(job.get("retryOf", "")), str(job.get("resolvedBy", "")),
             str(job.get("group", "")), str(job.get("note", "")), unit_label(job, model.zh),
@@ -754,6 +788,8 @@ class Details(QWidget):
         controls = QHBoxLayout()
         self.search = QLineEdit()
         self.search.setClearButtonEnabled(True)
+        self.archive_filter = QComboBox()
+        self.archive_filter.addItems(["", ""])
         self.history_button = QPushButton()
         self.history_menu = QMenu(self.history_button)
         self.history_button.setMenu(self.history_menu)
@@ -764,6 +800,7 @@ class Details(QWidget):
         self.history_menu.aboutToShow.connect(self.populate_history)
         self.updated_text = label(quiet=True)
         controls.addWidget(self.search, 1)
+        controls.addWidget(self.archive_filter)
         controls.addWidget(self.history_button)
         controls.addWidget(self.updated_text)
         outer.addLayout(controls)
@@ -794,6 +831,7 @@ class Details(QWidget):
         self.table.expanded.connect(lambda index: self.remember_expansion(index, True))
         self.table.collapsed.connect(lambda index: self.remember_expansion(index, False))
         self.search.textChanged.connect(self.filter_jobs)
+        self.archive_filter.currentIndexChanged.connect(self.filter_jobs)
         outer.addWidget(self.table, 1)
         self.inspector = panel()
         inspector_layout = QGridLayout(self.inspector)
@@ -866,11 +904,11 @@ class Details(QWidget):
     def remember_expansion(self, index, expanded):
         job = self.job_at(index)
         if job is not None and is_group(job):
-            expansion = self.search_expansion if self.proxy.query else self.group_expansion
+            expansion = self.search_expansion if self.proxy.query or self.proxy.archive_only else self.group_expansion
             expansion[job_key(job)] = expanded
 
     def restore_expansion(self):
-        searching = bool(self.proxy.query)
+        searching = bool(self.proxy.query or self.proxy.archive_only)
         expansion = self.search_expansion if searching else self.group_expansion
         with QSignalBlocker(self.table):
             for key, children in self.model.children.items():
@@ -888,12 +926,14 @@ class Details(QWidget):
             self.table.setCurrentIndex(index)
         elif self.proxy.rowCount():
             self.table.selectRow(0)
+        else:
+            self.table.setCurrentIndex(QModelIndex())
         self.show_job(self.table.currentIndex())
 
-    def filter_jobs(self, text):
+    def filter_jobs(self):
         selected = self.job_at(self.table.currentIndex())
         self.search_expansion.clear()
-        self.proxy.set_query(text)
+        self.proxy.set_filter(self.search.text(), self.archive_filter.currentIndex() == 1)
         self.restore_expansion()
         self.restore_selection(job_key(selected) if selected else None)
 
@@ -910,6 +950,9 @@ class Details(QWidget):
         self.refresh_button.setEnabled(not busy)
         self.search.setPlaceholderText(tr(zh, "搜索项目、作业 ID 或集群", "Search project, job ID or cluster"))
         self.search.setAccessibleName(self.search.placeholderText())
+        self.archive_filter.setItemText(0, tr(zh, "作业列表", "Job list"))
+        self.archive_filter.setItemText(1, tr(zh, "归档记录", "Archived jobs"))
+        self.archive_filter.setAccessibleName(tr(zh, "作业筛选", "Filter jobs"))
         self.updated_text.setText(update_text(snapshot, busy, zh))
         all_jobs = snapshot["jobs"] if snapshot else []
         self.retry_history = {job_key(job): job for job in all_jobs if job.get("_retryHidden")}
@@ -948,7 +991,7 @@ class Details(QWidget):
     def show_record(self, job):
         zh, demo = self.model.zh, self.model.demo
         if job is None:
-            self.inspector_title.setText(tr(zh, "没有匹配的作业", "No matching jobs") if self.search.text() else
+            self.inspector_title.setText(tr(zh, "没有匹配的作业", "No matching jobs") if self.proxy.query or self.proxy.archive_only else
                                          tr(zh, "没有作业记录", "No job records"))
             for widget in (self.identity, self.job_metrics, self.job_progress, self.job_notes):
                 widget.hide()
@@ -1103,32 +1146,33 @@ class FloatWindow(QWidget):
         self.close_button.setAccessibleName(tr(zh, "隐藏浮窗", "Hide float"))
         self.handle.setToolTip(tr(zh, "拖动移动浮窗", "Drag to move the floating window"))
         jobs = [job for job in snapshot["jobs"] if not job.get("_retryHidden")] if snapshot else []
-        actual_jobs = [job for job in jobs if not job["id"].startswith("@")]
+        actual_jobs = [job for job in jobs if not job["id"].startswith("@") and compact_priority(job) is not None]
         demo = bool(snapshot and snapshot.get("demo"))
         failures = len(snapshot["errors"]) if snapshot else 0
-        alerts = sum(attention(job) for job in actual_jobs)
-        if demo:
-            summary = tr(zh, "离线演示", "Offline demo")
-        elif failures or error:
-            summary = tr(zh, "采集有异常 · 查看详情", "Collection issues · See details")
-        elif not jobs:
-            summary = tr(zh, "暂无作业", "No jobs to show")
-        else:
-            summary = tr(zh, f"{len(actual_jobs)} 项作业 · {alerts} 项需关注", f"{len(actual_jobs)} jobs · {alerts} need attention")
+        alerts = sum(compact_issue(job) for job in actual_jobs)
         width = self.float_panel.width()
-        set_float_text(self.summary, summary, width - 28)
         updated = snapshot["updated"] if snapshot else now
         roots, children = partition_jobs(jobs)
         candidates = []
         for job in roots:
             members = children.get(job_key(job), ())
-            flagged = [STATE_ORDER[state_of(child)] for child in members if attention(child)]
-            state = state_of(job)
-            if state not in {"resolved", "completed", "handled"} or flagged:
-                priority = (min([STATE_ORDER[state], *flagged]), -len(flagged),
+            eligible = [priority for member in (job, *members) if (priority := compact_priority(member)) is not None]
+            if eligible:
+                priority = (min(eligible), -sum(compact_issue(child) for child in members),
                             remaining(job, updated, now) or math.inf)
                 candidates.append((priority, job, members))
         candidates.sort(key=lambda row: row[0])
+        if demo:
+            summary = tr(zh, "离线演示", "Offline demo")
+        elif failures or error:
+            summary = tr(zh, "采集有异常 · 查看详情", "Collection issues · See details")
+        elif not candidates:
+            summary = tr(zh, "暂无活动作业", "No active jobs")
+        elif not actual_jobs:
+            summary = tr(zh, "项目简报", "Project reports")
+        else:
+            summary = tr(zh, f"{len(actual_jobs)} 项作业 · {alerts} 项需关注", f"{len(actual_jobs)} jobs · {alerts} need attention")
+        set_float_text(self.summary, summary, width - 28)
         for row, (card, name, status, bar, group_info) in enumerate(self.rows):
             card.setVisible(row < len(candidates))
             if row >= len(candidates):

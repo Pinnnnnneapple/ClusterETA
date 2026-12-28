@@ -25,6 +25,7 @@ private let diagnostics = [
     "连接超时":"Connection timed out", "SSH 连接失败":"SSH connection failed",
     "找不到 SSH 客户端":"SSH client not found", "采集失败":"Collection failed",
     "简报读取失败":"Summary unavailable", "项目简报":"Project summary",
+    "未核实运行，保留原记录":"Run unverified, original record retained", "已归档":"Archived",
     "进度记录的时间或数值不一致":"Inconsistent progress timestamps or values",
     "进度记录缺少时间":"Missing progress timestamp", "进度记录晚于当前时间":"Progress timestamp is in the future",
     "进度记录已过期":"Stale progress", "无法核实检查点":"Checkpoint unavailable",
@@ -64,6 +65,7 @@ private func translatedError(_ message: String) -> String {
 
 enum JobState: String, CaseIterable {
     case running, queued, failed, completed, stalled, unknown, stale, paused, resolved, handled
+    case pending, review, ended, archived
 
     init(value: String) {
         self = Self(rawValue: value) ?? .unknown
@@ -81,6 +83,10 @@ enum JobState: String, CaseIterable {
         case .paused: tr("已暂停", "Paused")
         case .resolved: tr("已解决", "Resolved")
         case .handled: tr("已处理", "Handled")
+        case .pending: tr("待启动", "Pending")
+        case .review: tr("待验收", "Pending review")
+        case .ended: tr("已结束", "Ended")
+        case .archived: tr("已归档", "Archived")
         }
     }
 
@@ -90,8 +96,8 @@ enum JobState: String, CaseIterable {
         case .queued: .blue
         case .failed: .red
         case .completed: .green
-        case .stalled: .orange
-        case .unknown, .stale, .resolved, .handled: .secondary
+        case .stalled, .review: .orange
+        case .unknown, .stale, .resolved, .handled, .pending, .ended, .archived: .secondary
         case .paused: .purple
         }
     }
@@ -106,10 +112,12 @@ enum JobState: String, CaseIterable {
         case .stalled: 1
         case .running: 2
         case .queued: 3
-        case .paused: 4
-        case .stale, .unknown: 5
-        case .completed: 6
-        case .resolved, .handled: 7
+        case .review: 4
+        case .pending, .paused: 5
+        case .stale, .unknown: 6
+        case .completed, .ended: 7
+        case .resolved, .handled: 8
+        case .archived: 9
         }
     }
 }
@@ -244,6 +252,13 @@ struct Job: Codable {
     var requiresAttention: Bool {
         status.isAlert || status == .unknown || (status == .stale && !isResolvedFailure)
     }
+    var compactPriority: Int? {
+        switch status {
+        case .failed, .stalled, .running, .queued, .review: status.priority
+        case .stale where acceptsStoredFailureAction: JobState.failed.priority
+        default: nil
+        }
+    }
     var isSummary: Bool { id.hasPrefix("@") }
     var isGroup: Bool { isSummary && role == "group" }
     var isController: Bool { role == "controller" }
@@ -297,6 +312,10 @@ struct Job: Codable {
 
     var estimateUnavailable: String? {
         guard remainingSeconds == nil else { return nil }
+        switch status {
+        case .pending, .review, .ended, .archived: return nil
+        default: break
+        }
         switch etaReason {
         case "queued": return tr("开始运行后才能估算", "Estimate available after the job starts")
         case "paused": return tr("作业已暂停", "The job is paused")
@@ -364,6 +383,10 @@ struct Job: Codable {
     }
 
     func markedStale() -> Self {
+        switch status {
+        case .pending, .review, .ended, .archived: return self
+        default: break
+        }
         var job = self
         job.staleFailure = acceptsStoredFailureAction
         job.state = "stale"
@@ -389,6 +412,11 @@ struct JobSection: Identifiable {
     var controllers: [Job] { children.filter(\.isController) }
     var runningRetries: [Job] { children.filter(\.isRunningRetry) }
     var alertCount: Int { children.count { $0.requiresAttention } }
+    var compactAlertCount: Int {
+        children.count { child in
+            child.compactPriority.map { $0 <= JobState.stalled.priority } ?? false
+        }
+    }
     var runningCount: Int { children.count { !$0.isSummary && $0.status == .running } }
     var runningBreakdown: String? {
         let controllerCount = controllers.count { $0.status == .running }
@@ -808,8 +836,9 @@ final class Monitor: ObservableObject {
 
     var jobs: [Job] {
         displayedJobs.sorted { first, second in
-            if (first.eta != nil) != (second.eta != nil) { return first.eta != nil }
-            if let a = first.eta, let b = second.eta, a != b { return a < b }
+            let firstETA = first.remainingSeconds, secondETA = second.remainingSeconds
+            if (firstETA != nil) != (secondETA != nil) { return firstETA != nil }
+            if let a = firstETA, let b = secondETA, a != b { return a < b }
             if first.status.priority != second.status.priority {
                 return first.status.priority < second.status.priority
             }
@@ -821,8 +850,10 @@ final class Monitor: ObservableObject {
     var sections: [JobSection] { JobSection.partition(jobs) }
 
     var compactJobs: [JobSection] {
-        let visible = sections.filter { !$0.job.isResolvedFailure && ($0.job.status != .handled || !$0.children.isEmpty) }
-        return visible.filter { $0.alertCount > 0 } + visible.filter { $0.alertCount == 0 }
+        sections.compactMap { section -> (section: JobSection, priority: Int)? in
+            let priorities = ([section.job] + section.children).compactMap(\.compactPriority)
+            return priorities.min().map { (section, $0) }
+        }.sorted { $0.priority < $1.priority }.map(\.section)
     }
 
     var attentionCount: Int {
@@ -1436,7 +1467,7 @@ struct JobGroupRow: View {
 }
 
 enum Filter: CaseIterable, Identifiable {
-    case all, active, queued, attention, completed, resolved, history
+    case all, active, queued, attention, completed, resolved, archived, history
 
     var id: Self { self }
 
@@ -1448,18 +1479,20 @@ enum Filter: CaseIterable, Identifiable {
         case .attention: tr("需关注", "Needs attention")
         case .completed: JobState.completed.label
         case .resolved: JobState.resolved.label
+        case .archived: JobState.archived.label
         case .history: tr("处理记录", "Failure History")
         }
     }
 
-    func includes(_ job: Job) -> Bool {
+    func includes(_ job: Job, searching: Bool = false) -> Bool {
         switch self {
-        case .all: true
+        case .all: searching || job.status != .archived
         case .active: job.status == .running
         case .queued: job.status == .queued
         case .attention: job.requiresAttention
         case .completed: job.status == .completed
         case .resolved: job.isResolvedFailure
+        case .archived: job.status == .archived
         case .history: false
         }
     }
@@ -1478,8 +1511,9 @@ extension Job {
 extension JobSection {
     func matchingChildren(needle: String, filter: Filter) -> [Job]? {
         let parentMatches = job.matchesSearch(needle)
-        let visible = children.filter { filter.includes($0) && (parentMatches || $0.matchesSearch(needle)) }
-        return (parentMatches && filter.includes(job)) || !visible.isEmpty ? visible : nil
+        let searching = !needle.isEmpty
+        let visible = children.filter { filter.includes($0, searching: searching) && (parentMatches || $0.matchesSearch(needle)) }
+        return (parentMatches && filter.includes(job, searching: searching)) || !visible.isEmpty ? visible : nil
     }
 }
 
@@ -1728,6 +1762,7 @@ struct CompactJob: View {
 
     private func summary(_ section: JobSection) -> some View {
         let job = section.job
+        let alerts = section.compactAlertCount
         return VStack(alignment: .leading, spacing: 4) {
             HStack(spacing: 6) {
                 Circle().fill(job.stateColor).frame(width: 6, height: 6)
@@ -1741,11 +1776,11 @@ struct CompactJob: View {
                         .fixedSize()
                         .accessibilityLabel(tr("\(section.runningCount) 个作业运行中", "\(section.runningCount) jobs running"))
                 }
-                if section.alertCount > 0 {
-                    Label("\(section.alertCount)", systemImage: "exclamationmark.circle.fill")
+                if alerts > 0 {
+                    Label("\(alerts)", systemImage: "exclamationmark.circle.fill")
                         .foregroundStyle(.orange)
-                        .help(tr("\(section.alertCount) 个作业需关注", "\(section.alertCount) jobs need attention"))
-                        .accessibilityLabel(tr("\(section.alertCount) 个作业需关注", "\(section.alertCount) jobs need attention"))
+                        .help(tr("\(alerts) 个作业需关注", "\(alerts) jobs need attention"))
+                        .accessibilityLabel(tr("\(alerts) 个作业需关注", "\(alerts) jobs need attention"))
                         .fixedSize()
                 }
                 if let eta = job.remainingSeconds, !job.isGroup {
@@ -1781,8 +1816,10 @@ struct CompactJob: View {
                         Text(tr("整组剩余", "Group remaining")).foregroundStyle(.secondary)
                         Remaining(deadline: asOf.addingTimeInterval(eta))
                     }
-                } else if job.status == .stale, job.computedCount != nil {
-                    Text(job.status.label).foregroundStyle(.secondary)
+                }
+                if (job.status.isAlert || job.status == .review || job.status == .stale)
+                    && (job.computedCount != nil || section.runningCount > 0) {
+                    Text(job.status.label).foregroundStyle(job.stateColor)
                 }
             }
             EstimateDetails(asOf: asOf, job: job)
@@ -1942,7 +1979,7 @@ struct DesktopView: View {
     static func height(isDemo: Bool) -> CGFloat { isDemo ? 307 : 274 }
 
     private var featuredJobs: [JobSection] {
-        Array(monitor.compactJobs.filter { $0.job.status != .completed || $0.alertCount > 0 }.prefix(3))
+        Array(monitor.compactJobs.prefix(3))
     }
 
     var body: some View {

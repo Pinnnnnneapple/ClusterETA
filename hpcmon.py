@@ -38,7 +38,7 @@ def display(data, now):
             state = "resolved"
         elif state == "failed" and j.get("recoveringBy"):
             state = "recovering"
-        if not 0 <= age <= 1800:
+        if not 0 <= age <= 1800 and state not in ("archived", "pending", "review", "ended"):
             state = "stale"
         percent = j.get("progress")
         percent = "{:.0%}".format(percent) if percent is not None else "-"

@@ -4,7 +4,7 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.7.4 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
+**0.7.5 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
 
 Right-click a failed job in the details window to mark it handled or remove it. History lets you undo either action while the scheduler still reports the attempt. These choices stay on this device and keep new failures visible. They do not change server history or verify research outputs. See [linking a renamed retry](docs/retries.md).
 
@@ -148,3 +148,11 @@ A resumed run can publish both receipts with the same PID if their start timesta
 ```
 
 Without a reliable total, mark a run complete only when it explicitly reports success and either its exit code is 0 or its manifest passes validation. ETA uses incremental progress from the same run. The collector reads only the specified evidence and checks the identified process; it does not scan other processes or require a scheduler job ID. A completed status or an ETA is not scientific acceptance of the results.
+
+### Report freshness and archive
+
+Reports start with a 30-minute freshness window. After three distinct publication intervals the collector uses twice the median of the last five or fewer gaps, bounded to 30 minutes through 48 hours. A gap over a day resets learning. Set `intervalSeconds` (1–86400) on a `summaries` entry to specify its cadence. This does not extend scheduler or ETA freshness.
+
+For a report with only one active batch at a time, set `"singleActiveBatch": true`. With exactly one verified running batch, unbound metrics from other attempts marked `state: "unverified"` and `running_verified: false` go to the searchable archive. Zero-count inactive steps in that running attempt show as pending. Leave this off for parallel batches. The archive retains the last record per retired metric and attempt locally. A returning live record takes precedence. Archival does not establish acceptance.
+
+Use `produced_awaiting_review` for pending review. Ended groups describe observed members only. Their failures remain visible. To link a known report retry, add `"replacements": [{"failed":"old","failedId":"101","retry":"new","retryId":"102"}]` to that summary source. Both job IDs must match the report's `job_id` fields for the same workload and denominator. The replacement must have full counts and an explicit `accepted` or `verified` verdict.

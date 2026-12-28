@@ -10,7 +10,7 @@
 
 提前排队的保底作业也能识别。接手后有新进度才会折叠旧告警。[接力与简报去重配置](docs/retries.md#handoffs)。
 
-## 0.7.4 下载与快速开始
+## 0.7.5 下载与快速开始
 
 下载最新版本：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
 
@@ -162,3 +162,11 @@ ClusterETA 可在同一次采集中根据同一台主机上的回执识别恢复
 ## 自定义日志进度
 
 每次运行请新建日志，最后一行以整数计数和换行符结尾，数字不加千位分隔符。已有集群可离线修改进度规则。例如训练作业名为 `train_01`，工作目录中的 `run.log` 持续写入 `Step 23 / 100`，在高级设置填入作业名模式 `train*`、文件名 `run.log` 和标记 `Step`。组件会显示 23% 的进度。需要多个时间点才能预测剩余时间。多个作业共用工作目录时不会猜测日志归属。
+
+### 简报过期与归档
+
+默认按 30 分钟判断简报是否过期。采集器观察到至少 3 个不同的发布间隔后，取最近最多 5 个间隔的中位数，等待两个发布周期，最短 30 分钟，最长 48 小时。超过一天的断档会重新学习。可以在每个 `summaries` 条目设置 `intervalSeconds`（1 到 86400 秒）覆盖学习结果。作业和 ETA 仍按原来的时效检查。
+
+若一份简报每次只跟踪一个活动批次，可设置 `"singleActiveBatch": true`。只在简报中有唯一明确运行的批次时，才把其他带有不同 `attempt`、`state: "unverified"` 和 `running_verified: false` 的非绑定指标移入归档。同一批次还没起步的零进度指标显示待启动。并行批次不要启用此选项。已归档指标按批次保留最后一份记录，可通过归档筛选和搜索查找。重新运行时回到正常列表。归档不表示验收成功。
+
+`produced_awaiting_review` 表示待验收。已结束只表示当前能查到的组成员已退出，子作业的失败仍可查看。已核实的简报补跑可以在同一个简报条目中设置 `"replacements": [{"failed":"旧指标","failedId":"101","retry":"补跑指标","retryId":"102"}]`。两条记录的 `job_id` 和分母须匹配配置与工作范围，补跑须达到总量且明确为 `accepted` 或 `verified`。

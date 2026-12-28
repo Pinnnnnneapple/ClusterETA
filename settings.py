@@ -303,6 +303,22 @@ def load_config(path: Path) -> dict:
         _text(summary, "name", where)
         summary["file"] = _local_path(_text(summary, "file", where), directory, f"{where}.file")
         _validate_summary_bindings(summary.get("bindings", {}), where, schedulers)
+        if type(summary.get("singleActiveBatch", False)) is not bool:
+            raise ConfigError(f"{where}.singleActiveBatch must be a boolean")
+        interval = summary.get("intervalSeconds", 1800)
+        if type(interval) is not int or not 1 <= interval <= 86400:
+            raise ConfigError(f"{where}.intervalSeconds must be 1–86400")
+        used = set()
+        for link, field in _records(summary.get("replacements", []), f"{where}.replacements"):
+            keys = {"failed", "failedId", "retry", "retryId"}
+            if set(link) != keys:
+                raise ConfigError(f"{field} must identify both metrics and job IDs")
+            for key in keys:
+                _text(link, key, field)
+            names = {link["failed"], link["retry"]}
+            if len(names) != 2 or names & used or link["failedId"] == link["retryId"]:
+                raise ConfigError(f"{field} needs unique metrics and distinct job IDs")
+            used.update(names)
     return config
 
 
