@@ -43,6 +43,7 @@ class SchedulerTests(unittest.TestCase):
         jobs = probe._lsf_jobs(output)
         self.assertEqual([job["id"] for job in jobs], ["123[1]", "123[2]", "124", "125"])
         self.assertEqual([job["state"] for job in jobs], ["running", "queued", "failed", "completed"])
+        self.assertEqual(jobs[2]["failureCode"], "EXIT")
         self.assertEqual(jobs[0]["elapsed"], 420)
         self.assertEqual(jobs[0]["resources"], "slots=16")
         self.assertEqual(jobs[0]["cwd"], "/work/example")

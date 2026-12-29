@@ -7,6 +7,7 @@ import hashlib
 import json
 import math
 import os
+import re
 import shutil
 import statistics
 import subprocess
@@ -165,7 +166,28 @@ def _report_ttl(source, ts, now, clock):
 
 def _report_recoveries(source, payload):
     recovered = {}
-    for link in source.get("replacements", []):
+    links = list(source.get("replacements", []))
+    # A producer may attest an exact retry in its report instead of requiring
+    # a second local mapping. Never infer success from names or elapsed time.
+    reserved = {link[key] for link in links for key in ("failed", "retry")}
+    claims = Counter(v.get("retryOf") for v in payload.values()
+                     if isinstance(v, dict) and isinstance(v.get("retryOf"), str))
+    for name, item in payload.items():
+        if not isinstance(item, dict) or name in reserved:
+            continue
+        old_name = item.get("retryOf")
+        if not isinstance(old_name, str) or old_name in reserved or claims[old_name] != 1:
+            continue
+        old = payload.get(old_name)
+        if (isinstance(old, dict) and isinstance(item.get("retryUnit"), str)
+                and item["retryUnit"].strip() and old.get("retryUnit") == item["retryUnit"]
+                and isinstance(item.get("retryJobId"), str) and item["retryJobId"].strip()
+                and isinstance(item.get("job_id"), (int, str)) and str(item["job_id"]).strip()
+                and str(old.get("job_id")) == item["retryJobId"]
+                and str(item.get("job_id")) != item["retryJobId"]):
+            links.append(dict(failed=old_name, failedId=item["retryJobId"],
+                              retry=name, retryId=str(item.get("job_id"))))
+    for link in links:
         old, new = (payload.get(link[key]) for key in ("failed", "retry"))
         if (isinstance(old, dict) and isinstance(new, dict) and old.get("state") == "failed"
                 and new.get("state") in ("accepted", "verified")
@@ -176,6 +198,64 @@ def _report_recoveries(source, payload):
                 and new.get("running_verified") is not True and old.get("running_verified") is not True):
             recovered[link["failed"]] = "@" + link["retry"]
     return recovered
+
+
+_FAILURE_CODES = frozenset({"EXIT", "ZOMBI", "FAILED", "TIMEOUT", "OUT_OF_MEMORY",
+                            "CANCELLED", "NODE_FAIL", "PREEMPTED", "BOOT_FAIL", "DEADLINE",
+                            "REVOKED", "SPECIAL_EXIT"})
+
+
+def _summary_evidence(payload, attempt, data):
+    """Read only exact, batch-bound scheduler evidence. Never forward log text."""
+    records = [data]
+    report = payload.get("report")
+    prefix, sep, token = attempt.partition("/")
+    if sep and token and isinstance(report, dict):
+        batch = report.get(prefix.lower())
+        if isinstance(batch, dict) and batch.get("batch") == token:
+            children = batch.get("rows")
+            if isinstance(children, dict):
+                records.extend(v for v in children.values() if isinstance(v, dict)
+                               and (str(v.get("state")) in _FAILURE_CODES or str(v.get("scheduler")) in _FAILURE_CODES))
+    evidence = []
+    for record in records:
+        jid = str(record.get("job_id", record.get("job", "")))
+        code = str(record.get("scheduler"))
+        if code not in _FAILURE_CODES:
+            code = str(record.get("state"))
+        if re.fullmatch(r"[0-9]{1,20}(?:_[0-9]+|\[[0-9]+\])?", jid):
+            evidence.append((jid, code if code in _FAILURE_CODES else "FAILED"))
+    return evidence
+
+
+def _report_incidents(rows, source):
+    # A summary source is one namespace. A failure without an attempt is
+    # independent, even if another metric has the same label or counts.
+    groups = {}
+    for row in rows:
+        if row["state"] == "failed" and row.get("attempt", "").strip() and row["attempt"] == row["attempt"].strip():
+            groups.setdefault(row["attempt"], []).append(row)
+    for row in rows:
+        peers = groups.get(row.get("attempt")) if row["state"] == "failed" else None
+        if not peers or (len(peers) < 2 and not row.get("_failureEvidence")):
+            row.pop("_failureEvidence", None)
+            yield row
+            continue
+        if peers[0] is not row:
+            continue
+        evidence = sorted({pair for r in peers for pair in r.pop("_failureEvidence", [])})
+        batch = row["attempt"].split("/", 1)[0]
+        if not re.fullmatch(r"[A-Za-z0-9_.-]{1,32}", batch):
+            batch = "Batch"
+        details = ", ".join("#" + jid + " " + code for jid, code in evidence)
+        title = " · ".join([batch, details or "FAILED", str(len(peers)) + " 项指标"])
+        token = hashlib.sha256(json.dumps([source["name"], source["file"], row["attempt"]]).encode()).hexdigest()
+        yield dict(id="@incident:" + token, host=row["host"], project=row["host"], purpose=title,
+                   name=title, state="failed", stamp=row["stamp"], attempt=row["attempt"],
+                   notifyProject=row["host"], failureCode=evidence[0][1] if len(evidence) == 1 else "FAILED",
+                   failedJobs=[jid for jid, _ in evidence], incidentMembers=[r["id"] for r in peers],
+                   note=" · ".join(r["name"] + " %d/%d" % (r["done"], r["total"]) for r in peers),
+                   metrics=[{k: r[k] for k in ("name", "done", "total")} for r in peers])
 
 
 def local_rows(source, now=None, clock=None):
@@ -236,6 +316,10 @@ def local_rows(source, now=None, clock=None):
         row = dict(host=source["name"], id="@"+name, name=name, state=state,
                    done=done, total=total, stamp=ts, attempt=str(data.get("attempt", "")),
                    note="项目简报 · %d/%d · %s" % (done,total,payload["checked_bjt"]))
+        if state == "failed":
+            if not isinstance(attempt, str):
+                row["attempt"] = ""
+            row["_failureEvidence"] = _summary_evidence(payload, row["attempt"], data)
         if name in recovered:
             row["resolvedBy"] = recovered[name]
         if state == "archived":
@@ -755,6 +839,9 @@ def background_snapshot(rows, host, cache, now):
                 row["notify" + field.title()] = task[field]
         if resolved:
             row["notifyOriginalAttempt"] = _background_attempt(task["expected"])
+        if state == "failed" and re.fullmatch(r"exit [+-]?[0-9]{1,3}", str(evidence.get("failureCode"))):
+            row["failureCode"] = evidence["failureCode"]
+            row["note"] += " · " + row["failureCode"]
         background_forecast(row, history.setdefault(identifier, {}), now, task.get("stallSeconds", 900))
         jobs.append(row)
     _link_background_retries(tasks, jobs, observations, history, now)
@@ -811,6 +898,7 @@ def snapshot(config, db, fetch=remote):
             key = json.dumps([label, h["target"], h["scheduler"]])
             cache = db.setdefault(key, {})
             background = None
+            disconnected = False
             try:
                 rows = future.result()
                 if isinstance(rows, dict):
@@ -875,6 +963,8 @@ def snapshot(config, db, fetch=remote):
                     r.pop("generationReceiptVerified", None)
                     r.pop("generationReceipts", None)
                 for r, note in zip(rows, notes):
+                    if r["state"] == "failed" and r.get("failureCode"):
+                        note = " · ".join(filter(None, (r["failureCode"], note)))
                     if note and note != r.get("note"):
                         r["note"] = note + (" · "+r["note"] if r.get("note") else "")
                     limit, elapsed, eta = r.get("limit"), r.get("elapsed"), r.get("eta")
@@ -897,6 +987,7 @@ def snapshot(config, db, fetch=remote):
                 reason = ("连接超时" if isinstance(exc, subprocess.TimeoutExpired) else
                           "SSH 连接失败" if str(exc) == "SSH" else
                           "找不到 SSH 客户端" if str(exc) == "SSH client missing" else "采集失败")
+                disconnected = reason in ("连接超时", "SSH 连接失败", "找不到 SSH 客户端")
                 errors.append(label + " · " + reason)
                 reset_wrf_samples(cache.get("history", {}))
                 invalidate_explicit_retry_cache(h, cache, time.time())
@@ -911,7 +1002,7 @@ def snapshot(config, db, fetch=remote):
                     no_eta(stale)
                     stale["eta"] = None
                     jobs.append(stale)
-            if h.get("backgroundTasks") and not isinstance(background, list):
+            if not disconnected and h.get("backgroundTasks") and not isinstance(background, list):
                 errors.append(label + " · 后台任务读取失败")
             jobs.extend(background_snapshot(background, h, cache, time.time()))
     if local_tasks:
@@ -944,6 +1035,7 @@ def snapshot(config, db, fetch=remote):
                 else:
                     samples.append(row)
             enrich(samples, db.setdefault("summary:"+source["name"], {}), now)
+            visible = []
             for r, note in zip(rows, notes):
                 if r.get("note") == note:
                     r.pop("note")
@@ -952,7 +1044,8 @@ def snapshot(config, db, fetch=remote):
                         and _summary_superseded(r, source["bindings"][r["name"]],
                                                 scheduler_rows, healthy_progress, now)):
                     continue
-                jobs.append(r)
+                visible.append(r)
+            jobs.extend(_report_incidents(visible, source))
         except (ValueError, TypeError, KeyError, OSError):
             errors.append(source["name"] + " · 简报读取失败")
     return dict(updated=time.time(), jobs=jobs, errors=errors)

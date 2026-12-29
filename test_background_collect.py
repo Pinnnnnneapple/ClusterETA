@@ -380,6 +380,18 @@ class BackgroundSnapshotTests(unittest.TestCase):
             self.assertEqual(full["state"], "running")
             self.assertNotIn("eta", full)
 
+    def test_timeout_is_one_connection_problem(self):
+        def unavailable(_):
+            raise subprocess.TimeoutExpired("ssh", 30)
+        cache = {}
+        cfg = dict(hosts=[host()])
+        collect.snapshot(cfg, cache, lambda _: dict(scheduler=[dict(id="42", name="x", state="running")],
+                                                      background=[]))
+        result = collect.snapshot(cfg, cache, unavailable)
+        self.assertEqual(result["errors"], ["集群 · 连接超时"])
+        self.assertFalse(any(r["state"] == "failed" for r in result["jobs"]))
+        self.assertEqual(result["jobs"][0]["state"], "stale")
+
     def test_reader_errors_are_isolated_and_malformed_row_does_not_hide_other_tasks(self):
         self.host["backgroundTasks"].append(task("nov"))
         batch = dict(id="17", name="sample-download", state="queued")

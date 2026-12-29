@@ -4,7 +4,9 @@
 
 ClusterETA shows running jobs, queue states and time-to-completion estimates across clusters. It reads scheduler records and progress reported by the application. It keeps the original failure visible when a verified retry succeeds.
 
-**0.7.5 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
+**0.7.6 preview.** Desktop apps are available for macOS 14+ and Windows 10/11 x64. The Python CLI runs independently and requires no AI account.
+
+Connection errors appear separately. In one report, failed metrics with the same nonempty `attempt` share one alert. Use a unique value per batch attempt. For an accepted retry, supply `retryOf` (original metric name), `retryJobId` (original job ID as a string), matching `retryUnit` values and distinct `job_id` values. Desktop notifications may include job IDs. Bark omits them.
 
 Right-click a failed job in the details window to mark it handled or remove it. History lets you undo either action while the scheduler still reports the attempt. These choices stay on this device and keep new failures visible. They do not change server history or verify research outputs. See [linking a renamed retry](docs/retries.md).
 

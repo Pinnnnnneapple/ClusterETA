@@ -344,6 +344,8 @@ def _read_background(spec, row, now, tasks):
         row["_retryFiles"] = [hashlib.sha256(repr(key).encode()).hexdigest() for key in identities]
     row.update(_background_counts(receipt, spec.get("total")))
     if row["state"] == "failed":
+        if code is not None and code != 0:
+            row["failureCode"] = "exit " + str(code)
         if not exit_invalid and code != 0:
             row["retryFailureAt"] = max(stamp, exit_record[1]) if exit_record else stamp
             if exit_record is not None:

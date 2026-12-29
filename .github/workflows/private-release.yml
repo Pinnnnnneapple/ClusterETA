@@ -106,9 +106,9 @@ jobs:
           cd release
           sha256sum ClusterETA-macOS.dmg ClusterETA-Windows-Setup.exe ClusterETA-Windows-Portable.zip > SHA256SUMS.txt
           cat > notes.txt <<'NOTES'
-          Both desktops now separate archived reports, pending steps, review and ended groups. Compact views prioritize actionable failures and live work. Reports can follow their publishing interval.
+          Connection errors are labeled separately. Failed metrics from one report attempt now share a single alert. Native failure notifications can include local job IDs and scheduler exit details. Bark keeps the existing privacy boundary.
 
-          Mac 和 Windows 同步增加归档筛选，区分待启动、待验收和已结束的作业组。小窗优先显示异常和当前任务，简报按发布频率判断是否过期。
+          两端单独提示连接异常，按简报批次合并重复失败，优先展示运行中的作业。本机通知可显示作业编号与退出状态，Bark 不发送这些编号。
 
           macOS 14+; ad hoc signed. Gatekeeper may require approval in Privacy & Security.
           Windows 10/11 x64. SSH access to your cluster is required for live monitoring.

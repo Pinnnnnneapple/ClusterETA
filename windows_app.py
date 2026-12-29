@@ -681,8 +681,8 @@ class Monitor(QObject):
     def notify(self, notices):
         zh = self.zh
         title = notices[0]["title"] if len(notices) == 1 else tr(zh, "ClusterETA · 作业状态更新", "ClusterETA · Job updates")
-        message = notices[0]["body"] if len(notices) == 1 else "\n".join(
-            f"{notice['title'].removeprefix('ClusterETA · ')} · {notice['body']}" for notice in notices[:3])
+        message = (notices[0].get("localBody") or notices[0]["body"]) if len(notices) == 1 else "\n".join(
+            f"{notice['title'].removeprefix('ClusterETA · ')} · {notice.get('localBody') or notice['body']}" for notice in notices[:3])
         if len(notices) > 3:
             message += tr(zh, f"\n另有 {len(notices) - 3} 项", f"\n{len(notices) - 3} more")
         icon = (QSystemTrayIcon.MessageIcon.Warning if any(notice["level"] == "warning" for notice in notices)

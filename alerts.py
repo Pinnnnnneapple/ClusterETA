@@ -120,8 +120,26 @@ def _notice(entries, parent, grouped, zh):
     if len(entries) == 1 and _number(progress) and 0 <= progress <= 1:
         summary += f" · {progress:.0%}"
     subject = label or (("作业组" if zh else "Job group") if grouped else ("作业" if zh else "Job"))
-    return {"title": "ClusterETA · " + subject, "body": summary,
-            "level": "warning" if WARNINGS & counts.keys() else "info"}
+    notice = {"title": "ClusterETA · " + subject, "body": summary,
+              "level": "warning" if WARNINGS & counts.keys() else "info"}
+    local = []
+    for job, events in entries:
+        if "failed" not in events or not job.get("failureCode"):
+            continue
+        code = job["failureCode"]
+        if not isinstance(code, str) or not re.fullmatch(
+                r"EXIT|ZOMBI|TIMEOUT|FAILED|OUT_OF_MEMORY|CANCELLED|NODE_FAIL|PREEMPTED|"
+                r"BOOT_FAIL|DEADLINE|REVOKED|SPECIAL_EXIT|(?:PBS )?exit [+-]?[0-9]{1,12}", code):
+            continue
+        ids = job.get("failedJobs", [job["id"]])
+        if isinstance(ids, list):
+            numbers = ["#" + i for i in ids if isinstance(i, str)
+                       and re.fullmatch(r"[0-9]{1,20}(?:_[0-9]+|\[[0-9]+\])?", i)]
+            local.append(" ".join(numbers[:4] + [code]))
+    if local:
+        # Native-only field. The Bark payload uses title and body exclusively.
+        notice["localBody"] = " · ".join([summary] + local)[:256]
+    return notice
 
 
 def _retry_notices(jobs, counts, old_rows, updated):
@@ -209,6 +227,15 @@ def _observe(request):
         key = _token(host, identifier)
         old = old_rows.get(key)
         sig = _signature(job, updated)
+        # When metrics first collapse into one incident, carry forward the
+        # observed attempt. Initial snapshots and past warnings stay silent.
+        if identifier.startswith("@incident:") and not old and sig:
+            members = job.get("incidentMembers")
+            if isinstance(members, list):
+                prior = [old_rows.get(_token(host, metric)) for metric in members if _text(metric)]
+                matches = [r for r in prior if r and r.get("signature") == sig and r.get("present")]
+                if matches:
+                    old = next((r for r in matches if "failed" in r.get("events", [])), matches[0])
         original = job.get("notifyOriginalAttempt")
         link = (_token(original) if (state == "resolved" and identifier.startswith("bg-")
                                      and _text(job.get("resolvedBy")) and _text(original)) else None)

@@ -439,6 +439,44 @@ class WindowsUI(unittest.TestCase):
         floating.render(dict(snapshot, jobs=jobs[:-3]), False, False, "", now)
         self.assertTrue(all(row[0].isHidden() for row in floating.rows))
 
+    def test_native_notifications_prefer_local_body(self):
+        monitor = self.monitor()
+        monitor.tray = Mock()
+        notice = {"title": "ClusterETA · Job", "body": "public", "localBody": "local", "level": "warning"}
+        monitor.notify([notice])
+        self.assertEqual(monitor.tray.showMessage.call_args.args[1], "local")
+        monitor.notify([notice, dict(notice, localBody="")])
+        self.assertEqual(monitor.tray.showMessage.call_args.args[1], "Job · local\nJob · public")
+        monitor.tray = None
+
+    def test_incident_order_details_and_connection_errors(self):
+        monitor = self.monitor()
+        now = time.time()
+        running = dict(host="Orion", id="42", name="run", project="Active", state="running")
+        failed = dict(running, id="43", project="Failed", state="failed")
+        incident = dict(host="Orion", id="@incident:abc", name="MP2 · #292605 · EXIT · 5 项指标",
+                        purpose="MP2 · #292605 · EXIT · 5 项指标", project="MP2", state="failed",
+                        note="5 项指标 · 2 缺失 · 3 异常")
+        snapshot = {"updated": now, "jobs": [incident, running, failed], "errors": []}
+        monitor.floating.render(snapshot, True, False, "", now)
+        self.assertEqual([row[1].property("fullText").split(" · ")[0] for row in monitor.floating.rows],
+                         ["Failed", "Active", "MP2"])
+        self.assertEqual(monitor.floating.summary.property("fullText"), "2 项作业 · 2 项需关注")
+        monitor.details.render(snapshot, True, False, False, "", False, now)
+        self.assertEqual(monitor.details.metrics[2][1].text(), "2")
+        monitor.details.show_record(incident)
+        self.assertIn("MP2", monitor.details.inspector_title.text())
+        self.assertIn("#292605", monitor.details.inspector_title.text())
+        self.assertIn("2 缺失", monitor.details.job_notes.text())
+        stale = stale_snapshot(snapshot)
+        monitor.details.render(stale, True, False, False, "", False, now)
+        self.assertEqual(monitor.details.metrics[2][1].text(), "2")
+        monitor.floating.render(dict(stale, errors=["Orion · 连接超时"]), True, False, "", now)
+        self.assertIn("连接异常", monitor.floating.summary.property("fullText"))
+        monitor.details.render(dict(stale, errors=["Orion · SSH 连接失败"]), True, False, False, "", False, now)
+        self.assertIn("连接异常", monitor.details.banner.text())
+        self.assertIn("状态过期", monitor.details.model.data(monitor.details.model.index(0, 0)))
+
     def test_estimate_sources_countdown_range_and_unknown_reasons(self):
         monitor = self.monitor()
         now = time.time()

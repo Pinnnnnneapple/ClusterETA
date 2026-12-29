@@ -250,7 +250,8 @@ struct Job: Codable {
         status == .resolved || (status == .stale && resolvedBy?.isEmpty == false)
     }
     var requiresAttention: Bool {
-        status.isAlert || status == .unknown || (status == .stale && !isResolvedFailure)
+        if isIncident && status == .stale { return false }
+        return status.isAlert || status == .unknown || (status == .stale && !isResolvedFailure)
     }
     var compactPriority: Int? {
         switch status {
@@ -259,6 +260,7 @@ struct Job: Codable {
         default: nil
         }
     }
+    var isIncident: Bool { id.hasPrefix("@incident:") }
     var isSummary: Bool { id.hasPrefix("@") }
     var isGroup: Bool { isSummary && role == "group" }
     var isController: Bool { role == "controller" }
@@ -278,6 +280,10 @@ struct Job: Codable {
                 return "\(batch) · \(project)"
             }
             return batch
+        }
+        if isIncident, let purpose, !purpose.isEmpty {
+            if let project, !project.isEmpty, !purpose.hasPrefix(project + " ·") { return "\(project) · \(purpose)" }
+            return purpose
         }
         let parts = [project, purpose ?? schedulerTitle].compactMap { label -> String? in
             guard let label = label?.trimmingCharacters(in: .whitespacesAndNewlines), !label.isEmpty else { return nil }
@@ -395,7 +401,8 @@ struct Job: Codable {
         job.etaSource = nil
         job.etaReason = "stale"
         job.eta_spread = nil
-        job.note = tr("刷新失败 · 上次记录", "Refresh failed · Last known data")
+        let staleNote = tr("刷新失败 · 上次记录", "Refresh failed · Last known data")
+        job.note = isIncident && note?.isEmpty == false ? "\(staleNote) · \(note!)" : staleNote
         if id.hasPrefix("bg-"), resolvedBy?.hasPrefix("bg-") == true {
             job.resolvedBy = nil
         }
@@ -569,6 +576,7 @@ struct AlertNotice: Codable {
     let title: String
     let body: String
     let level: String
+    var localBody: String? = nil
 }
 
 enum JobAlerts {
@@ -754,6 +762,10 @@ final class Monitor: ObservableObject {
     var errors: [String] {
         [refreshError, alertObservationError].compactMap { $0 } + (snapshot?.errors ?? []).map(translatedError)
     }
+    var hasConnectionError: Bool {
+        (snapshot?.errors ?? []).contains { $0.contains("找不到 SSH 客户端") || $0.contains("连接超时") || $0.contains("SSH 连接失败") || $0.contains("Connection timed out") || $0.contains("SSH connection failed") }
+    }
+    var errorLabel: String { hasConnectionError ? tr("连接异常", "Connection error") : tr("采集异常", "Collection errors") }
     var updateDate: Date? { snapshot.map { Date(timeIntervalSince1970: $0.updated) } }
 
     private static func recoveryIsFresh(_ updated: TimeInterval) -> Bool {
@@ -851,13 +863,16 @@ final class Monitor: ObservableObject {
 
     var compactJobs: [JobSection] {
         sections.compactMap { section -> (section: JobSection, priority: Int)? in
-            let priorities = ([section.job] + section.children).compactMap(\.compactPriority)
+            let priorities = ([section.job] + section.children).compactMap { job -> Int? in
+                if job.isIncident { return job.status == .failed ? 5 : nil }
+                return job.compactPriority.map { $0 * 2 }
+            }
             return priorities.min().map { (section, $0) }
         }.sorted { $0.priority < $1.priority }.map(\.section)
     }
 
     var attentionCount: Int {
-        displayedJobs.count { !$0.isSummary && $0.requiresAttention }
+        displayedJobs.count { (!$0.isSummary && $0.requiresAttention) || ($0.isIncident && $0.status.isAlert) }
     }
 
     func count(where includes: (JobState) -> Bool) -> Int {
@@ -978,7 +993,7 @@ final class Monitor: ObservableObject {
         for notice in notices {
             let content = UNMutableNotificationContent()
             content.title = notice.title
-            content.body = notice.body
+            content.body = notice.localBody ?? notice.body
             content.threadIdentifier = "ClusterETA.jobs"
             try? await center.add(UNNotificationRequest(identifier: UUID().uuidString, content: content, trigger: nil))
         }
@@ -1655,7 +1670,7 @@ struct Dashboard: View {
                 VStack(alignment: .leading, spacing: 9) {
                     if !monitor.errors.isEmpty {
                         VStack(alignment: .leading, spacing: 5) {
-                            Label(tr("采集异常", "Collection errors"), systemImage: "exclamationmark.triangle.fill")
+                            Label(monitor.errorLabel, systemImage: "exclamationmark.triangle.fill")
                                 .font(.callout.weight(.semibold))
                             ForEach(Array(monitor.errors.enumerated()), id: \.offset) { _, error in
                                 Text(error)
@@ -1930,7 +1945,7 @@ struct MenuView: View {
                     countLabel(Filter.attention.label, monitor.attentionCount, .orange)
                 }
                 if !monitor.errors.isEmpty {
-                    Label(tr("采集异常 · \(monitor.errors.count) 条", "Collection errors · \(monitor.errors.count)"), systemImage: "exclamationmark.triangle")
+                    Label("\(monitor.errorLabel) · \(monitor.errors.count)", systemImage: "exclamationmark.triangle")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                         .help(monitor.errors.joined(separator: "\n"))
@@ -2037,11 +2052,11 @@ struct DesktopView: View {
                 UpdateLabel(monitor: monitor)
                 Spacer()
                 if !monitor.errors.isEmpty {
-                    Image(systemName: "exclamationmark.triangle.fill")
+                    Label(monitor.errorLabel, systemImage: "exclamationmark.triangle.fill")
                         .font(.caption)
                         .foregroundStyle(.orange)
                         .help(monitor.errors.joined(separator: "\n"))
-                        .accessibilityLabel(tr("采集异常", "Collection errors"))
+                        .accessibilityLabel(monitor.errorLabel)
                 }
             }
         }
@@ -2227,7 +2242,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate, UNUserNotificationCent
 
     private func updateMenuIcon() {
         guard let button = statusItem?.button else { return }
-        let alerts = monitor.count { $0.isAlert }
+        let alerts = monitor.attentionCount
         let active = monitor.count { $0 == .running }
         let hasIssue = alerts > 0 || !monitor.errors.isEmpty
         let symbol = hasIssue ? "exclamationmark.circle" : "waveform.path.ecg"

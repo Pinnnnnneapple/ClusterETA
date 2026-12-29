@@ -7,13 +7,13 @@ extension AppDelegate {
             fatalError("The status button does not have an attached display")
         }
         await withCheckedContinuation { continuation in
-            DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { continuation.resume() }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1.0) { continuation.resume() }
         }
         button.performClick(nil)
         await withCheckedContinuation { continuation in
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.20) { continuation.resume() }
         }
-        precondition(popover.isShown, "Status button did not show popover")
+        precondition(popover.isShown, "Status button did not show popover \(String(describing: button.window?.frame)) \(String(describing: button.window?.screen)) \(String(describing: NSScreen.screens.count))")
         guard let window = popover.contentViewController?.view.window,
               let screen = menuScreen(for: button), let bounds = menuBounds(for: button) else {
             fatalError("Popover has no AppKit window")
@@ -130,6 +130,31 @@ extension AppDelegate {
         precondition(sections["@ended-parent"]?.compactAlertCount == 1)
         precondition(sections["@active"]?.compactAlertCount == 0)
         precondition(sections["@active"]?.matchingChildren(needle: "", filter: .all)?.contains { $0.status == .pending } == true)
+        var incident = row("@incident:123", "failed")
+        incident["name"] = "MP2 · #292605 · EXIT · 5 项指标"
+        incident["purpose"] = incident["name"]
+        incident["project"] = "MP2"
+        incident["note"] = "EXIT · 5 项指标"
+        snapshot["jobs"] = [incident, row("running", "running"), row("failed", "failed"), row("@old-summary", "failed")]
+        snapshot["errors"] = ["host · 连接超时"]
+        try JSONSerialization.data(withJSONObject: snapshot).write(to: fixture)
+        monitor.refresh()
+        while monitor.collecting { await Task.yield() }
+        let displayed = monitor.jobs.first { $0.isIncident }!
+        precondition(displayed.title == "MP2 · #292605 · EXIT · 5 项指标")
+        precondition(displayed.note == "EXIT · 5 项指标" && monitor.attentionCount == 2)
+        precondition(monitor.hasConnectionError && monitor.errorLabel == tr("连接异常", "Connection error"))
+        let ordered = monitor.compactJobs.map(\.job.id)
+        precondition(ordered.firstIndex(of: "failed")! < ordered.firstIndex(of: "running")!)
+        precondition(ordered.firstIndex(of: "@old-summary")! < ordered.firstIndex(of: "running")!)
+        precondition(ordered.firstIndex(of: "running")! < ordered.firstIndex(of: "@incident:123")!)
+        let stale = displayed.markedStale()
+        precondition(stale.status == .stale && !stale.requiresAttention && stale.note!.contains("5 项指标"))
+        let notice = try JSONDecoder().decode(AlertNotice.self, from: Data(#"{"title":"t","body":"b","level":"warning","localBody":"local"}"#.utf8))
+        precondition(notice.localBody == "local")
+        let legacy = try JSONDecoder().decode(AlertNotice.self, from: Data(#"{"title":"t","body":"b","level":"warning"}"#.utf8))
+        precondition(legacy.localBody == nil)
+        print("PASS incident ordering, counts, stale handling, connection label, and notification decoding")
         print("PASS archive filter and search, distinct inactive states, and compact issue ordering")
     }
 

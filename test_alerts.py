@@ -199,6 +199,18 @@ class TransitionTests(unittest.TestCase):
         self.assertEqual(len(after["notices"]), 1)
         self.assertIn("Second", after["notices"][0]["title"])
 
+    def test_incident_transition_uses_local_ids_only_once(self):
+        previous = observe([job("@a", attempt="run"), job("@b", attempt="run")])
+        event = job("@incident:batch", state="failed", attempt="run", notifyProject="Forecast",
+                    incidentMembers=["@a", "@b"], failureCode="EXIT", failedJobs=["81243"])
+        result = observe([event], previous["previous"], updated=NOW + 1)
+        notice, = result["notices"]
+        self.assertEqual(notice["title"], "ClusterETA · Forecast")
+        self.assertEqual(notice["body"], "Failed")
+        self.assertEqual(notice["localBody"], "Failed · #81243 EXIT")
+        self.assertEqual(observe([event], result["previous"], updated=NOW + 2)["notices"], [])
+        self.assertEqual(observe([event])["notices"], [])
+
     def test_one_success_notice_for_retry_chain(self):
         a = job("1", "failed", recoveringBy="3")
         b = job("2", "failed", retryOf="1", recoveringBy="3")
@@ -266,6 +278,11 @@ class TransportTests(unittest.TestCase):
             self.assertEqual((method, path, headers["Content-Type"]), ("POST", "/push", "application/json"))
             self.assertEqual(json.loads(payload), {"device_key": "MockDeviceKey", "title": "ClusterETA",
                                                     "body": "推送测试"})
+            connection.getresponse.return_value = FakeResponse(b'{"code":200}')
+            sent = alerts.handle({"op": "send", "url": URL, "notices": [
+                dict(title="Study", body="Failed", localBody="#12345 EXIT")]})
+            self.assertTrue(sent["ok"])
+            self.assertNotIn(b"12345", connection.request.call_args.args[2])
             for status, body in ((302, b"{}"), (200, b"{\"code\": 400}"), (200, b"x" * 4097)):
                 response = FakeResponse(body)
                 response.status = status

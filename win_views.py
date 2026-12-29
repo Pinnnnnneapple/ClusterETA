@@ -150,6 +150,8 @@ def attention(job):
 
 def compact_priority(job):
     state = state_of(job)
+    if job["id"].startswith("@incident:"):
+        return 2.5 if state == "failed" else None
     if state == "stale" and job.get("_staleFailure"):
         return COMPACT_PRIORITY["failed"]
     return COMPACT_PRIORITY.get(state)
@@ -325,6 +327,8 @@ def diagnostic(text, zh):
 
 def error_text(message, zh):
     prefix, separator, reason = message.rpartition(" · ")
+    if reason in ("连接超时", "SSH 连接失败", "找不到 SSH 客户端"):
+        return prefix + separator + tr(zh, "连接异常", "Connection problem") + " · " + diagnostic(reason, zh)
     return prefix + separator + diagnostic(reason, zh)
 
 
@@ -961,7 +965,8 @@ class Details(QWidget):
         scheduler_jobs = [job for job in jobs if not job["id"].startswith("@")]
         counts = (sum(state_of(job) == "running" for job in scheduler_jobs),
                   sum(state_of(job) == "queued" for job in scheduler_jobs),
-                  sum(attention(job) for job in scheduler_jobs))
+                  sum(attention(job) for job in scheduler_jobs) +
+                  sum(state_of(job) == "failed" for job in jobs if job["id"].startswith("@incident:")))
         for (name, count), wording, value in zip(self.metrics, (RUNNING, QUEUED, ATTENTION), counts):
             name.setText(tr(zh, *wording))
             count.setText(str(value))
@@ -1149,7 +1154,8 @@ class FloatWindow(QWidget):
         actual_jobs = [job for job in jobs if not job["id"].startswith("@") and compact_priority(job) is not None]
         demo = bool(snapshot and snapshot.get("demo"))
         failures = len(snapshot["errors"]) if snapshot else 0
-        alerts = sum(compact_issue(job) for job in actual_jobs)
+        alerts = sum(compact_issue(job) for job in actual_jobs) + sum(
+            state_of(job) == "failed" for job in jobs if job["id"].startswith("@incident:"))
         width = self.float_panel.width()
         updated = snapshot["updated"] if snapshot else now
         roots, children = partition_jobs(jobs)
@@ -1165,7 +1171,10 @@ class FloatWindow(QWidget):
         if demo:
             summary = tr(zh, "离线演示", "Offline demo")
         elif failures or error:
-            summary = tr(zh, "采集有异常 · 查看详情", "Collection issues · See details")
+            summary = (tr(zh, "连接异常 · 查看详情", "Connection problem · See details")
+                       if snapshot and any(any(reason in item for reason in ("连接超时", "SSH 连接失败", "找不到 SSH 客户端"))
+                                           for item in snapshot["errors"]) else
+                       tr(zh, "采集有异常 · 查看详情", "Collection issues · See details"))
         elif not candidates:
             summary = tr(zh, "暂无活动作业", "No active jobs")
         elif not actual_jobs:

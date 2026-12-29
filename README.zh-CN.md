@@ -2,6 +2,8 @@
 
 在 Mac 菜单栏、桌面浮窗和详情窗口查看多台集群上的作业。优先显示有剩余时间预测的作业。默认每 10 分钟刷新一次，也可手动刷新。应用退出或电脑休眠期间不采集。
 
+连接异常单独显示。同一份报告中，失败指标的 `attempt` 相同且非空时合并提醒，每次提交请使用不同的批次标识。补跑验收成功后，可用 `retryOf` 指向原指标名，`retryJobId` 填原作业号字符串。两次记录应有相同的 `retryUnit` 和不同的 `job_id`。本机通知可显示作业号，Bark 不发送作业号。
+
 在详情窗口右键点击失败作业，可以标记为已处理或从列表移除。在 Mac 的「处理记录」或 Windows 的「失败处理记录」中撤销操作后，仍在采集范围内的作业会重新显示。操作仅在本机生效，保留服务器记录，后续新失败仍会提醒。补跑完成不代表科研结果通过验收。参见[关联改名补跑](docs/retries.md)。
 
 补跑关系已确认、续跑正常时，桌面端会折叠旧失败，在当前作业上用黄色显示**已恢复运行**，保留进度和剩余时间。再次失败会重新标红并按设置提醒。参见[补跑配置](docs/retries.md)。
@@ -10,7 +12,7 @@
 
 提前排队的保底作业也能识别。接手后有新进度才会折叠旧告警。[接力与简报去重配置](docs/retries.md#handoffs)。
 
-## 0.7.5 下载与快速开始
+## 0.7.6 下载与快速开始
 
 下载最新版本：[macOS DMG](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-macOS.dmg)、[Windows 安装版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Setup.exe)、[Windows 便携版](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/ClusterETA-Windows-Portable.zip)。请用 [SHA256SUMS.txt](https://github.com/Pinnnnnneapple/ClusterETA/releases/latest/download/SHA256SUMS.txt) 核对下载文件。macOS 14 及以上支持 Intel 和 Apple Silicon，无需本机 Python 或 Xcode；打开 DMG，将 ClusterETA 拖入「应用程序」后启动。应用为临时签名，可能需要在「隐私与安全性」中允许打开。Windows 10/11 x64 版本未签名；便携版请先解压再运行。本地设置和历史保存在下述数据目录。
 

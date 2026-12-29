@@ -97,6 +97,38 @@ class SummaryTests(unittest.TestCase):
         self.collect([], bindings={}, metrics=dict(prior=dict(previous, running_verified=True)), age=1)
         self.assertEqual(states(NOW), dict(prior="running"))
 
+    def test_multiple_failed_metrics_keep_one_batch_and_all_counts(self):
+        item = dict(completed=1, total=4, state="failed", attempt="demo/token")
+        report = dict(demo=dict(batch="token", rows=dict(
+            first=dict(job="123", scheduler="EXIT"), other=dict(job="124", scheduler="DONE"))))
+        metrics = dict(files=item, frames=dict(item, completed=2, total=5), report=report)
+        rows = self.collect([], metrics=metrics)["jobs"]
+        self.assertEqual(len(rows), 1)
+        issue = rows[0]
+        self.assertTrue(issue["id"].startswith("@incident:"))
+        self.assertEqual(issue["failedJobs"], ["123"])
+        self.assertIn("EXIT", issue["name"])
+        self.assertNotIn("124", issue["name"])
+        self.assertNotIn("progress", issue)
+        self.assertIn("frames 2/5", issue["note"])
+        report["demo"]["batch"] = "wrong"
+        rows = self.collect([], metrics=dict(reversed(list(metrics.items()))))["jobs"]
+        self.assertEqual(rows[0]["id"], issue["id"])
+        self.assertEqual(rows[0]["failedJobs"], [])
+        for token in ("other", "", None):
+            rows = self.collect([], metrics=dict(one=item, two=dict(item, attempt=token)))["jobs"]
+            self.assertEqual(len(rows), 2)
+
+    def test_report_retry_needs_matching_prior_work_and_success(self):
+        data = dict(old=dict(job_id="21", retryUnit="run-1", state="failed", completed=1, total=4),
+                    new=dict(job_id="22", retryUnit="run-1", retryOf="old", retryJobId="21",
+                             state="accepted", completed=4, total=4))
+        self.assertEqual(collect._report_recoveries({}, data), {"old": "@new"})
+        for change in (dict(retryUnit="other"), dict(retryJobId="20"), dict(completed=3),
+                       dict(state="running"), dict(job_id="21"), dict(running_verified=True)):
+            self.assertFalse(collect._report_recoveries({}, dict(data, new=dict(data["new"], **change))))
+        self.assertFalse(collect._report_recoveries({}, dict(data, third=dict(data["new"], job_id="23"))))
+
     def test_cadence_uses_distinct_publications(self):
         clock = {}
         for i in range(4):

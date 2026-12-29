@@ -317,6 +317,8 @@ def _lsf_jobs(output, wide=False, extended=False):
         # LSF's finish display is an estimate except for DONE and EXIT jobs.
         job = _job(jid, name, state, submit, start, elapsed=elapsed, resources=resources,
                    cwd=cwd, finish=finish if raw in {"DONE", "EXIT"} else "")
+        if state == "failed":
+            job["failureCode"] = raw
         if complete_command:
             job["commandKey"] = hashlib.sha256(encoded).hexdigest()
         jobs.append(job)
@@ -437,6 +439,9 @@ def _pbs_jobs(output, username):
                          resources, cwd,
                          _wall_seconds(fields.get("Resource_List.walltime", "")),
                          finish=fields.get("obittime", ""), submitted=fields.get("ctime", "")))
+        if state == "failed":
+            code = fields.get("Exit_status", fields.get("exit_status", ""))
+            jobs[-1]["failureCode"] = "PBS exit " + code
     return jobs
 
 
@@ -477,6 +482,8 @@ def _slurm_jobs(output, accounting=False):
         jobs.append(_job(jid, name, state, submit, start,
                          elapsed=_wall_seconds(runtime), resources=resources, cwd=cwd,
                          limit=_wall_seconds(wall), finish=finish))
+        if state == "failed":
+            jobs[-1]["failureCode"] = raw.split()[0].rstrip("+")
     return jobs
 
 
